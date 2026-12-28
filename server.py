@@ -31,6 +31,24 @@ IS_WIN = os.name == "nt"
 CLAUDE = shutil.which("claude") or os.path.expanduser(
     "~/.local/bin/claude.exe" if IS_WIN else "~/.local/bin/claude")
 TOKEN = secrets.token_urlsafe(24)
+# Одноразовые коды для ссылок, которые уходят в аргументы чужого процесса (браузера):
+# аргументы видны другим пользователям машины, поэтому сам токен туда не кладем.
+_boot_codes: dict[str, float] = {}
+_boot_lock = threading.Lock()
+
+
+def new_boot_code() -> str:
+    code = secrets.token_urlsafe(24)
+    with _boot_lock:
+        _boot_codes[code] = time.time() + 60
+    return code
+
+
+def redeem_boot_code(code: str) -> bool:
+    """Код действует один раз и не дольше минуты."""
+    with _boot_lock:
+        expires = _boot_codes.pop(code, 0)
+    return time.time() < expires
 TAIL_BYTES = 1_500_000
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BG_ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -713,7 +731,8 @@ def open_terminal(cwd: str, argv: list[str]) -> str:
                                      stderr=subprocess.DEVNULL)
                     return "ok"
         if tmux_panes():                         # без графики: новое окно в работающем tmux
-            return call(["tmux", "new-window", "-c", cwd, shlex.join(argv)])
+            # папку передаем внутри команды: значение -c tmux разбирает как свой формат
+            return call(["tmux", "new-window", f"cd {shlex.quote(cwd)} && exec {shlex.join(argv)}"])
     except OSError as e:
         return f"error: {e}"
     return "noterm"
@@ -880,6 +899,15 @@ class Handler(BaseHTTPRequestHandler):
         self.json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.host_ok() and self.path == "/api/boot":       # обмен одноразового кода на токен
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                code = str(json.loads(self.rfile.read(min(n, 2000)) or b"{}").get("code") or "")
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                code = ""
+            if redeem_boot_code(code):
+                return self.json(200, {"token": TOKEN})
+            return self.json(403, {"error": "Ссылка уже использована или устарела."})
         if not self.host_ok() or not self.api_ok():
             return self.json(403, {"error": "forbidden"})
         if self.path == "/api/names":
@@ -951,16 +979,17 @@ def main():
     # который браузер на сервер не отправляет.
     url = f"http://127.0.0.1:{srv.server_address[1]}/#{TOKEN}"
     print(f"Офис агентов: {url}", flush=True)
+    base = url.split("#")[0]
     if args.window:
         browser = find_app_browser()
         if browser:
-            subprocess.Popen([browser, f"--app={url}", "--window-size=1320,860"],
+            subprocess.Popen([browser, f"--app={base}#boot={new_boot_code()}", "--window-size=1320,860"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             print("Не нашел Chrome, Edge или Chromium: открываю в обычном браузере.", flush=True)
-            webbrowser.open(url)
+            webbrowser.open(f"{base}#boot={new_boot_code()}")
     elif args.open:
-        webbrowser.open(url)
+        webbrowser.open(f"{base}#boot={new_boot_code()}")
     if args.exit_with_parent:
         parent = os.getppid()
 

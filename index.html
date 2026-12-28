@@ -202,14 +202,66 @@
 </aside>
 
 <script>
-const TOKEN = location.hash.slice(1) || sessionStorage.getItem("officeToken") || "";
+const DEMO = new URLSearchParams(location.search).has("demo");   // ?demo: офис с выдуманными сессиями
+const HASH = location.hash.slice(1);
+let TOKEN = HASH.startsWith("boot=") ? "" : HASH || sessionStorage.getItem("officeToken") || "";
 sessionStorage.setItem("officeToken", TOKEN);
 history.replaceState(null, "", "/");
+/* Ссылка от --open и --window несет одноразовый код: меняем его на токен. */
+async function boot() {
+  if (!HASH.startsWith("boot=")) return;
+  try {
+    const r = await fetch("/api/boot", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: HASH.slice(5) }) });
+    if (r.ok) { TOKEN = (await r.json()).token; sessionStorage.setItem("officeToken", TOKEN); }
+  } catch (e) {}
+}
 const LABEL = { working: "работает", idle: "свободен", blocked: "ждет вас" };
 const $ = id => document.getElementById(id);
 let sessions = [], selected = null, feedKey = "";
 
+/* ---------- демо-режим: выдуманные данные, сервер не опрашивается ---------- */
+function demoApi(path) {
+  const now = Date.now(), min = 60000;
+  const mk = (i, name, project, state, kind, text, extra) => Object.assign({
+    sessionId: "demo-" + i, key: "demo-" + i, name, origName: null, cwd: "/home/dev/" + project, project, folder: null,
+    kind, state, startedAt: now - (40 - i) * 30 * min, lastAt: new Date(now - i * 2 * min).toISOString(),
+    now: text, nowRole: state === "working" ? "tool" : "assistant", canFocus: true,
+    canSend: kind === "interactive" && state !== "blocked", hint: null, subagents: [], parent: null, orphan: false, talks: [],
+  }, extra);
+  const bot = (id, name, description) => ({ id, name, description, active: true, at: now / 1000 });
+  if (path === "/api/sessions") return [
+    mk(1, "Рефакторинг платежей", "backend", "working", "interactive", "Edit: src/payments/refund.ts",
+       { subagents: [bot("a1", "Explore", "Найти все вызовы старого API"), bot("a2", "code-review", "Проверить миграцию")] }),
+    mk(2, "Тесты для возвратов", "backend", "working", "background", "Bash: npm test -- refund", { parent: "demo-1" }),
+    mk(3, "Ревью PR #42", "backend", "blocked", "background", "Жду решения: поставить апрув?", { parent: "demo-1" }),
+    mk(4, "Миграция базы", "backend", "idle", "interactive", "Миграция готова, откат проверен.", { talks: ["demo-7"] }),
+    mk(5, "Поиск бага в кеше", "backend", "working", "interactive", "Read: src/cache/store.ts"),
+    mk(6, "Лендинг: новая шапка", "website", "idle", "interactive", "Сверстал шапку, жду замечаний."),
+    mk(7, "Схема API для сайта", "website", "idle", "interactive", "Согласовал поля с бэкендом.", { talks: ["demo-4"] }),
+    mk(8, "Экран входа", "mobile-app", "working", "interactive", "Edit: app/screens/Login.tsx"),
+    mk(9, "Локализация", "mobile-app", "idle", "interactive", "Добавил 34 строки перевода."),
+  ];
+  if (path === "/api/usage") return {
+    day: { input: 5200, output: 1840000, cacheWrite: 7300000, cacheRead: 96000000, usd: 61.4, unpriced: 0, total: 105145200 },
+    week: { input: 21000, output: 6900000, cacheWrite: 31000000, cacheRead: 412000000, usd: 274.9, unpriced: 0, total: 449921000 },
+    month: { input: 64000, output: 19800000, cacheWrite: 98000000, cacheRead: 1310000000, usd: 842.3, unpriced: 0, total: 1427864000 },
+  };
+  if (path.endsWith("/feed")) return [
+    { role: "user", text: "Перенеси возвраты на новый платежный API и не сломай старые заказы." },
+    { role: "tool", text: "Grep: refundOrder(" },
+    { role: "tool", text: "Read: src/payments/refund.ts" },
+    { role: "assistant", text: "Старый API вызывается в трех местах. Начну с refund.ts, остальные два места обернул в адаптер, чтобы старые заказы шли прежним путем." },
+    { role: "tool", text: "Agent: Найти все вызовы старого API" },
+    { role: "tool", text: "Edit: src/payments/refund.ts" },
+    { role: "user", text: "Ок. Тесты запусти отдельной сессией." },
+    { role: "assistant", text: "Запустил фоновую сессию «Тесты для возвратов», она прогонит набор refund и вернется с отчетом." },
+    { role: "tool", text: "Edit: src/payments/adapter.ts" },
+  ];
+  return { ok: true };
+}
+
 async function api(path, body) {
+  if (DEMO) return demoApi(path);
   const r = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: { "X-Office-Token": TOKEN, "Content-Type": "application/json" },
@@ -992,10 +1044,12 @@ async function loadUsage() {
     return chip;
   }));
 }
-tick();
-setInterval(tick, 3000);
-loadUsage();
-setInterval(loadUsage, 60000);
+boot().then(() => {
+  tick();
+  setInterval(tick, 3000);
+  loadUsage();
+  setInterval(loadUsage, 60000);
+});
 </script>
 </body>
 </html>
