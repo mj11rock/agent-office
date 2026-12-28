@@ -1,0 +1,1000 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Офис агентов</title>
+<style>
+  :root {
+    --ink: #ece6d8; --muted: #9a9384; --wall: #3a3a48;
+    --panel: #1b1b22; --line: #34343f;
+    --working: #4fc08d; --blocked: #ff6b4d; --idle: #77715f;
+    --user-bg: #ece6d8; --user-ink: #1b1b22;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 14px/1.45 -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+    color: var(--ink); background: #15151b; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 14px; flex-wrap: nowrap; white-space: nowrap;
+    padding: 0 20px; height: 58px; align-items: center;
+  }
+  h1 { font: 700 22px/1 var(--mono); letter-spacing: -0.02em; margin: 0; }
+  .tally { display: flex; gap: 18px; color: var(--muted); font: 12px var(--mono); }
+  .tally b { color: var(--ink); font-weight: 700; }
+  dialog {
+    background: var(--panel); color: var(--ink); border: 3px solid #f2d24b; padding: 18px 20px; width: 440px; max-width: 92vw;
+  }
+  dialog::backdrop { background: rgba(8, 8, 12, .6); }
+  dialog h3 { margin: 0 0 12px; font: 700 16px var(--mono); }
+  dialog label { display: block; font: 12px var(--mono); color: var(--muted); margin-bottom: 10px; }
+  dialog select, dialog input:not([type=radio]), dialog textarea {
+    display: block; width: 100%; margin-top: 4px; font: 13px var(--mono); color: var(--ink);
+    background: #0c0c10; border: 2px solid var(--wall); padding: 6px 8px;
+  }
+  dialog textarea { height: 90px; resize: vertical; }
+  dialog #n-path { margin: -4px 0 10px; }
+  dialog .modes { display: flex; gap: 18px; margin-bottom: 6px; }
+  dialog .modes label { color: var(--ink); display: flex; gap: 6px; align-items: center; margin: 0; }
+  button.act.ghost { background: transparent; color: var(--ink); border: 1.5px solid var(--line); }
+  #cmds { border-top: 1px solid var(--line); max-height: 230px; overflow: auto; font: 12px var(--mono); }
+  #cmds div { padding: 6px 16px; cursor: pointer; display: flex; gap: 10px; }
+  #cmds div b { color: #f2d24b; white-space: nowrap; }
+  #cmds div span { color: var(--muted); }
+  #cmds div.on, #cmds div:hover { background: var(--line); }
+  #rename {
+    position: fixed; z-index: 20; width: 290px; font: 600 13px var(--mono); color: #1a1a22;
+    background: #f2d24b; border: 2px solid #0c0c10; padding: 5px 8px; outline: none;
+  }
+  .pen { all: unset; cursor: pointer; color: var(--muted); font-size: 15px; padding: 0 5px; border-radius: 4px; }
+  .pen:hover, .pen:focus-visible { color: #f2d24b; background: var(--line); }
+  #p-orig:empty { display: none; }
+  .hbtn { font: 600 12px var(--mono); color: var(--ink); background: #0c0c10; border: 2px solid var(--wall); padding: 4px 10px; cursor: pointer; }
+  .hbtn:hover, .hbtn[aria-expanded="true"] { border-color: #f2d24b; color: #f2d24b; }
+  #tree {
+    position: fixed; top: 58px; left: 12px; z-index: 5; max-width: 460px; max-height: calc(100vh - 110px); overflow: auto;
+    background: #0c0c10; border: 2px solid #f2d24b; padding: 10px 12px; font: 12px/1.7 var(--mono); white-space: pre;
+  }
+  #tree .row { all: unset; display: block; cursor: pointer; white-space: pre; }
+  #tree .row:hover, .rel button:hover { color: #f2d24b; }
+  #tree .sub, #tree .hint { color: var(--muted); }
+  #tree .lines { color: #5c5a66; }
+  .rel { padding: 10px 20px; border-bottom: 1px solid var(--line); font: 12px/1.6 var(--mono); color: var(--muted); }
+  .rel:empty { display: none; }
+  .rel button { all: unset; cursor: pointer; color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+  .rel .act-on { color: var(--working); }
+  .usage { margin-left: auto; display: flex; gap: 8px; font: 12px var(--mono); }
+  body.open .usage { margin-right: 440px; }
+  body.open .usage .chip span { display: none; }
+  .usage .chip { border: 2px solid var(--wall); background: #0c0c10; padding: 4px 9px; white-space: nowrap; cursor: help; }
+  .usage .chip span { color: var(--muted); }
+  .usage .chip b { color: #f2d24b; }
+  .usage .chip i { font-style: normal; color: var(--working); margin-left: 6px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .working .dot, .dot.working { background: var(--working); }
+  .blocked .dot, .dot.blocked { background: var(--blocked); }
+  .idle .dot, .dot.idle, .dot.unknown { background: var(--idle); }
+
+  main {
+    height: calc(100vh - 58px); overflow: auto; display: flex;
+    padding: 0 12px 34px; transition: padding-right .2s;
+  }
+  body.open main { padding-right: 452px; }
+  canvas { image-rendering: pixelated; display: block; margin: auto; flex: none; border: 3px solid #0c0c10; box-shadow: 0 0 0 3px #3a3a48; }
+  #status {
+    position: fixed; left: 0; bottom: 0; right: 0; padding: 7px 16px;
+    font: 12px var(--mono); color: #cfc9ba; background: #0c0c10; border-top: 2px solid #3a3a48;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  body.open #status { right: 440px; }
+  .empty { padding: 60px 28px; color: var(--muted); font: 14px var(--mono); }
+
+  aside {
+    position: fixed; top: 0; right: 0; bottom: 0; width: 440px; max-width: 100vw;
+    background: var(--panel); border-left: 3px solid var(--wall);
+    display: flex; flex-direction: column;
+    transform: translateX(100%); transition: transform .2s;
+  }
+  body.open aside { transform: none; }
+  .phead { padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
+  .phead h2 { margin: 0 30px 6px 0; font-size: 17px; line-height: 1.25; }
+  .meta { font: 11.5px var(--mono); color: var(--muted); word-break: break-all; }
+  .meta .state { color: var(--ink); font-weight: 700; margin-right: 10px; }
+  .close {
+    all: unset; cursor: pointer; position: absolute; top: 14px; right: 16px;
+    font: 20px/1 var(--mono); padding: 4px 8px; border-radius: 6px; color: var(--muted);
+  }
+  .close:hover { background: var(--line); color: var(--ink); }
+  .actions { margin-top: 12px; display: flex; gap: 8px; align-items: center; }
+  button.act {
+    font: 600 12.5px inherit; font-family: inherit; cursor: pointer;
+    background: var(--ink); color: var(--panel); border: 0; border-radius: 6px; padding: 8px 12px;
+  }
+  button.act:disabled { opacity: .45; cursor: default; }
+  .note { font-size: 12px; color: var(--muted); }
+  .note.err { color: var(--blocked); }
+
+  .feed { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { white-space: pre-wrap; overflow-wrap: anywhere; flex-shrink: 0; }
+  .msg.user {
+    align-self: flex-end; max-width: 88%; background: var(--user-bg); color: var(--user-ink);
+    padding: 8px 12px; border-radius: 12px 12px 2px 12px;
+  }
+  .msg.tool {
+    font: 11.5px var(--mono); color: var(--muted);
+    border-left: 2px solid var(--line); padding-left: 9px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .msg.assistant.long { max-height: 15em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); cursor: pointer; }
+  .feed .none { color: var(--muted); font: 12px var(--mono); }
+
+  #form { display: flex; gap: 8px; padding: 12px 16px 16px; border-top: 1px solid var(--line); }
+  #form textarea {
+    flex: 1; resize: none; height: 58px; font: inherit; color: var(--ink);
+    background: transparent; border: 1.5px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  #form textarea:focus { outline: none; border-color: var(--ink); }
+  .cant { padding: 12px 20px 16px; border-top: 1px solid var(--line); }
+
+</style>
+</head>
+<body>
+<header>
+  <h1>Офис агентов</h1>
+  <div class="tally" id="tally"></div>
+  <button class="hbtn" id="treebtn" aria-expanded="false">Иерархия</button>
+  <button class="hbtn" id="newbtn">+ Сессия</button>
+  <div class="usage" id="usage" aria-label="Расход токенов"></div>
+</header>
+<main id="floor"><canvas id="office" aria-label="Пиксельный офис: кликните по агенту, чтобы открыть его сессию"></canvas></main>
+<dialog id="newdlg" aria-label="Новая сессия">
+  <form method="dialog" id="newform">
+    <h3>Новая сессия</h3>
+    <label>Папка проекта
+      <select id="n-cwd"></select>
+    </label>
+    <input id="n-path" hidden placeholder="/полный/путь/к/папке" aria-label="Путь к папке">
+    <label>Название (необязательно)
+      <input id="n-name" maxlength="80">
+    </label>
+    <label>Задача
+      <textarea id="n-prompt" placeholder="Что сделать агенту"></textarea>
+    </label>
+    <div class="modes">
+      <label><input type="radio" name="n-mode" value="bg" checked> В фоне</label>
+      <label><input type="radio" name="n-mode" value="term"> В новом окне iTerm2</label>
+    </div>
+    <div class="note err" id="n-err"></div>
+    <div class="actions">
+      <button class="act" id="n-go" value="go">Запустить</button>
+      <button class="act ghost" value="cancel" formnovalidate>Отмена</button>
+    </div>
+  </form>
+</dialog>
+<input id="rename" hidden maxlength="80" aria-label="Новое название">
+<nav id="tree" hidden aria-label="Кто кого запустил"></nav>
+<div id="status">Кликните по агенту, чтобы открыть его сессию</div>
+
+<aside id="panel" aria-label="Сессия агента">
+  <div class="phead">
+    <button class="close" id="close" aria-label="Закрыть">×</button>
+    <h2><span id="p-name"></span> <button class="pen" id="p-rename" title="Переименовать сессию в офисе" aria-label="Переименовать сессию">✎</button></h2>
+    <div class="meta" id="p-orig"></div>
+    <div class="meta"><span class="state" id="p-state"></span><span id="p-kind"></span></div>
+    <div class="meta" id="p-cwd"></div>
+    <div class="actions">
+      <button class="act" id="p-focus">Открыть в терминале</button>
+      <span class="note" id="p-note"></span>
+    </div>
+  </div>
+  <div class="rel" id="p-rel"></div>
+  <div class="feed" id="feed"></div>
+  <div id="cmds" hidden role="listbox" aria-label="Команды"></div>
+  <form id="form">
+    <textarea id="text" placeholder="Сообщение агенту или / для команд. Enter отправляет, Shift+Enter переносит строку"></textarea>
+    <button class="act" id="sendbtn">Отправить</button>
+  </form>
+  <div class="cant note" id="cant"></div>
+</aside>
+
+<script>
+const TOKEN = location.hash.slice(1) || sessionStorage.getItem("officeToken") || "";
+sessionStorage.setItem("officeToken", TOKEN);
+history.replaceState(null, "", "/");
+const LABEL = { working: "работает", idle: "свободен", blocked: "ждет вас" };
+const $ = id => document.getElementById(id);
+let sessions = [], selected = null, feedKey = "";
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "X-Office-Token": TOKEN, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || "Ошибка " + r.status);
+  return data;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+const stateClass = s => (s in LABEL ? s : "unknown");
+function hue(sid) { let h = 0; for (const c of sid) h = (h * 31 + c.charCodeAt(0)) % 360; return h; }
+function ago(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return "только что";
+  if (s < 3600) return Math.floor(s / 60) + " мин назад";
+  if (s < 86400) return Math.floor(s / 3600) + " ч назад";
+  return Math.floor(s / 86400) + " дн назад";
+}
+
+/* ---------- пиксельный офис ---------- */
+const CW = 48, CH = 56, WALL = 40, LW = 136, M = 16, GAP = 16, WORKMAX = 480;
+const CARPETS = ["#7f9bc4", "#8fb58a", "#c79c8c", "#b59ac4", "#c4b97f", "#7fbdb8"];
+const HAIRS = ["#3b2a1e", "#17171c", "#d9b25a", "#a8452c", "#8a8d94", "#5b3a7a", "#2f5d8a"];
+const SKINS = ["#f3cfa8", "#e0ac7e", "#b9805a", "#8d5b3c"];
+const STATE_COLOR = { working: "#4fc08d", blocked: "#ff6b4d", idle: "#a9a394", unknown: "#a9a394" };
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const cv = $("office"), g = cv.getContext("2d");
+const bg = document.createElement("canvas"), bgc = bg.getContext("2d");
+let office = null, officeKey = "", scale = 2, hover = null, now = 0;
+const actors = new Map();
+
+function hash(str) { let h = 2166136261; for (const c of str) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return h >>> 0; }
+function rnd(n) { n = Math.imul(n ^ (n >>> 15), 2246822519); n = Math.imul(n ^ (n >>> 13), 3266489917); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; }
+function R(c, x, y, w, h, color) { c.fillStyle = color; c.fillRect(Math.round(x), Math.round(y), w, h); }
+
+function buildOffice() {
+  const groups = new Map();
+  for (const s of [...sessions].sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0))) {
+    if (!groups.has(s.cwd)) groups.set(s.cwd, []);
+    groups.get(s.cwd).push(s);
+  }
+  for (const [cwd, l] of groups) {             // дочерние сессии садятся сразу за родителем
+    const ids = new Set(l.map(s => s.sessionId)), out = [];
+    const add = s => { out.push(s); l.filter(c => c.parent === s.sessionId).forEach(add); };
+    l.filter(s => !ids.has(s.parent)).forEach(add);
+    groups.set(cwd, out);
+  }
+  const list = [...groups].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
+  const key = JSON.stringify(list.map(([cwd, l]) => [cwd, l[0].project, l.map(s => s.sessionId)]));
+  if (key === officeKey) return;
+  officeKey = key;
+  const zones = [], cells = new Map();
+  let x = M, y = WALL + M + 10, rowH = 0, right = M;
+  list.forEach(([cwd, l], zi) => {
+    const cols = Math.min(Math.max(l.length, 2), 4), rows = Math.ceil(l.length / cols);
+    const w = cols * CW + 12, h = rows * CH + 12;
+    if (x > M && x + w > M + WORKMAX) { x = M; y += rowH + 24; rowH = 0; }
+    const zone = { x, y, w, h, cwd, folder: l[0].folder, name: l[0].project || cwd, color: CARPETS[zi % CARPETS.length], desks: [] };
+    for (let i = 0; i < cols * rows; i++) {
+      const cell = { x: x + 6 + (i % cols) * CW, y: y + 6 + Math.floor(i / cols) * CH, sid: l[i] ? l[i].sessionId : null };
+      zone.desks.push(cell);
+      if (cell.sid) cells.set(cell.sid, cell);
+    }
+    zones.push(zone);
+    right = Math.max(right, x + w); rowH = Math.max(rowH, h); x += w + GAP;
+  });
+  const workW = Math.max(right - M, 400);
+  const LX = M + workW + GAP;
+  const RY = 232, W = LX + LW, H = Math.max(y + rowH + M, RY + 104);
+  const seats = [0, 1, 2].flatMap(i => [
+    { x: LX + 50 + i * 22, y: RY + 41, dir: "down", sit: true, walk: RY + 24 },
+    { x: LX + 50 + i * 22, y: RY + 78, dir: "up", sit: true, walk: RY + 90, chair: true },
+  ]);
+  const spots = [
+    { x: LX + 49, y: 74, dir: "up" }, { x: LX + 77, y: 74, dir: "up" },
+    { x: LX + 113, y: 76, dir: "up" },
+    { x: LX + 62, y: 134, dir: "down", sit: true, via: 14 }, { x: LX + 90, y: 134, dir: "down", sit: true, via: 14 },
+    { x: LX + 24, y: 200, dir: "down" }, { x: LX + 112, y: 206, dir: "left" },
+  ];
+  for (const p of spots) p.kind = "spot";
+  for (const p of seats) p.kind = "seat";
+  for (const c of cells.values()) { c.kind = "desk"; c.px = c.x + 24; c.py = c.y + 41; }
+  office = { zones, cells, W, H, LX, RY, spots, seats, corridor: LX + 9 };
+  drawStatic();
+  for (const [sid, a] of actors) {           // после перепланировки все возвращаются за столы
+    const cell = cells.get(sid);
+    if (cell) seat(a, cell);
+  }
+  actors.forEach((a, sid) => { if (!cells.has(sid)) actors.delete(sid); });
+  fit();
+}
+
+function seat(a, cell) {
+  a.cell = cell; a.at = cell; a.dest = null; a.x = cell.px; a.y = cell.py; a.path = null; a.dir = "up";
+  a.timer = 4 + rnd(a.h + Math.floor(now)) * 22;
+}
+
+function drawStatic() {
+  const { W, H, LX, zones } = office, c = bgc;
+  bg.width = W; bg.height = H;
+  // пол рабочей зоны
+  for (let ty = 0; ty < H; ty += 16) for (let tx = 0; tx < LX; tx += 16)
+    R(c, tx, ty, 16, 16, ((tx + ty) / 16) % 2 ? "#cdd2d9" : "#c4c9d1");
+  // паркет лаунжа
+  R(c, LX, 0, LW, H, "#c79d66");
+  for (let py = WALL; py < H; py += 8) {
+    R(c, LX, py, LW, 1, "#b38a54");
+    for (let px = LX + ((py / 8) % 2 ? 10 : 26); px < W; px += 32) R(c, px, py, 1, 8, "#b38a54");
+  }
+  R(c, LX, WALL, 1, H, "#a98250");
+  // стена
+  R(c, 0, 0, W, WALL, "#eadfc6"); R(c, 0, 0, W, 5, "#5b4a3a"); R(c, 0, WALL - 4, W, 4, "#8f7658");
+  R(c, 0, WALL, W, 2, "rgba(0,0,0,.12)");
+  for (let wx = 24, i = 0; wx + 44 < LX; wx += 92, i++) {
+    R(c, wx, 9, 44, 24, "#fbfbf6"); R(c, wx + 2, 11, 40, 20, "#8fd0f2");
+    R(c, wx + 2, 24, 40, 7, "#a9dcf5"); R(c, wx + 21, 11, 2, 20, "#fbfbf6");
+    R(c, wx + 6 + (i * 7) % 9, 14, 9, 2, "#fff"); R(c, wx + 8 + (i * 7) % 9, 13, 5, 1, "#fff");
+    R(c, wx + 28, 18, 8, 2, "#fff"); R(c, wx - 1, 33, 46, 2, "#d5c8a8");
+    const dx = wx + 56;                       // между окнами: доска или постер
+    if (dx + 26 < LX) {
+      if (i % 2) { R(c, dx, 11, 26, 18, "#6b5a48"); R(c, dx + 1, 12, 24, 16, "#f6f6f2");
+        R(c, dx + 3, 15, 12, 1, "#3a6ea5"); R(c, dx + 3, 18, 17, 1, "#c8442b"); R(c, dx + 3, 21, 9, 1, "#3a6ea5"); R(c, dx + 16, 23, 5, 3, "#f2d24b"); }
+      else { R(c, dx + 4, 10, 18, 21, "#33384a"); R(c, dx + 6, 12, 14, 9, "#f2a65a"); R(c, dx + 9, 15, 8, 6, "#e9724c"); R(c, dx + 6, 23, 14, 2, "#eee"); R(c, dx + 6, 27, 9, 1, "#aaa"); }
+    }
+  }
+  // лаунж: окно, стойка с кофемашиной, кулер, диван, столик, растения
+  R(c, LX + 8, 9, 22, 24, "#fbfbf6"); R(c, LX + 10, 11, 18, 20, "#8fd0f2"); R(c, LX + 10, 24, 18, 7, "#a9dcf5");
+  R(c, LX + 36, 36, 60, 12, "#f3efe6"); R(c, LX + 36, 36, 60, 1, "#fff"); R(c, LX + 36, 48, 60, 12, "#6f7785"); R(c, LX + 36, 59, 60, 1, "#4b5160");
+  R(c, LX + 65, 50, 1, 9, "#4b5160");
+  R(c, LX + 41, 20, 15, 20, "#2b2d36"); R(c, LX + 43, 22, 11, 5, "#c8442b"); R(c, LX + 45, 30, 7, 7, "#15161b"); R(c, LX + 47, 34, 3, 4, "#f6f6f2"); R(c, LX + 52, 24, 1, 1, "#7dff9b");
+  R(c, LX + 62, 33, 4, 5, "#f6f6f2"); R(c, LX + 68, 33, 4, 5, "#f6f6f2"); R(c, LX + 74, 33, 4, 5, "#e9c46a");
+  R(c, LX + 82, 28, 10, 10, "#8a5a2b"); R(c, LX + 83, 29, 8, 3, "#f2d24b");
+  R(c, LX + 108, 26, 10, 12, "#bfe6fa"); R(c, LX + 109, 27, 3, 7, "#e4f5fd"); R(c, LX + 107, 38, 12, 22, "#eef0f3"); R(c, LX + 107, 59, 12, 1, "#b8bcc4"); R(c, LX + 110, 44, 2, 2, "#3a6ea5"); R(c, LX + 114, 44, 2, 2, "#c8442b");
+  R(c, LX + 34, 108, 86, 76, "#a2485a"); R(c, LX + 36, 110, 82, 72, "#b85c6e"); R(c, LX + 40, 114, 74, 64, "#a2485a"); R(c, LX + 42, 116, 70, 60, "#b85c6e");
+  R(c, LX + 44, 108, 64, 12, "#2f4f73"); R(c, LX + 44, 108, 64, 2, "#3f6592");           // спинка дивана
+  R(c, LX + 44, 120, 64, 12, "#3f6592"); R(c, LX + 44, 118, 6, 16, "#2f4f73"); R(c, LX + 102, 118, 6, 16, "#2f4f73");
+  R(c, LX + 75, 120, 1, 12, "#2f4f73"); R(c, LX + 44, 132, 64, 2, "#263f5c");
+  R(c, LX + 62, 160, 28, 10, "#d9a566"); R(c, LX + 62, 160, 28, 1, "#e8bd85"); R(c, LX + 62, 170, 28, 3, "#a8743c");
+  R(c, LX + 66, 162, 5, 4, "#f6f6f2"); R(c, LX + 78, 163, 8, 5, "#7fbdb8");
+  plant(c, LX + 114, 150); plant(c, LX + 16, 52); plant(c, 4, WALL + 6);
+  // переговорка: стеклянные стены, дверь сверху слева, стол на шестерых, экран
+  const RY = office.RY, RB = RY + 100;
+  R(c, LX, RY, LW, RB - RY, "#3f6f73");
+  c.fillStyle = "rgba(255,255,255,.07)";
+  for (let py = RY + 4; py < RB; py += 4) for (let px = LX + 2 + (py % 8 ? 0 : 2); px < W; px += 4) c.fillRect(px, py, 1, 1);
+  R(c, LX + 20, RY, LW - 20, 4, "#bfe6fa"); R(c, LX + 20, RY, LW - 20, 1, "#eef9ff"); R(c, LX + 20, RY + 3, LW - 20, 1, "#6fa9c4");
+  R(c, LX, RY, 2, 4, "#6b5a48"); R(c, LX + 18, RY, 2, 4, "#6b5a48");
+  for (let px = LX + 48; px < W; px += 30) R(c, px, RY, 1, 4, "#6fa9c4");
+  R(c, LX, RY + 4, 2, RB - RY - 4, "#bfe6fa"); R(c, LX, RB - 3, LW, 3, "#bfe6fa"); R(c, W - 2, RY, 2, RB - RY, "#bfe6fa");
+  R(c, LX + 110, RY + 30, 4, 34, "#2a2a33"); R(c, LX + 111, RY + 32, 2, 30, "#3a6ea5"); R(c, LX + 114, RY + 44, 3, 6, "#555a66"); // экран на стене
+  for (const p of office.seats) {
+    R(c, p.x - 6, p.y - (p.chair ? 9 : 16), 12, 9, "#454c5e");
+    if (!p.chair) R(c, p.x - 7, p.y - 19, 14, 4, "#2e3340");
+  }
+  R(c, LX + 34, RY + 44, 76, 3, "rgba(0,0,0,.18)");
+  R(c, LX + 36, RY + 42, 68, 18, "#d9a566"); R(c, LX + 36, RY + 42, 68, 1, "#e8bd85"); R(c, LX + 36, RY + 60, 68, 4, "#a8743c");
+  R(c, LX + 44, RY + 47, 8, 5, "#f6f6f2"); R(c, LX + 66, RY + 49, 10, 6, "#3f434d"); R(c, LX + 67, RY + 50, 8, 4, "#7ad7ff"); R(c, LX + 88, RY + 47, 3, 4, "#c8442b");
+  for (const p of office.seats) if (p.chair) { R(c, p.x - 7, p.y - 6, 14, 5, "#2e3340"); R(c, p.x - 7, p.y - 6, 14, 1, "#3d4352"); }
+  // зоны проектов
+  for (const z of zones) {
+    R(c, z.x, z.y, z.w, z.h, z.color);
+    c.fillStyle = "rgba(255,255,255,.10)";
+    for (let py = z.y + 2; py < z.y + z.h - 1; py += 4) for (let px = z.x + 2 + (py % 8 ? 0 : 2); px < z.x + z.w - 1; px += 4) c.fillRect(px, py, 1, 1);
+    c.fillStyle = "rgba(0,0,0,.22)";
+    c.fillRect(z.x, z.y, z.w, 1); c.fillRect(z.x, z.y + z.h - 1, z.w, 1); c.fillRect(z.x, z.y, 1, z.h); c.fillRect(z.x + z.w - 1, z.y, 1, z.h);
+    for (const d of z.desks) drawDesk(c, d.x, d.y, hash(d.sid || z.name + d.x + d.y));
+  }
+}
+function plant(c, x, y) {
+  R(c, x + 1, y + 12, 8, 7, "#b5653a"); R(c, x, y + 11, 10, 2, "#c9784a");
+  R(c, x + 2, y + 2, 6, 10, "#3f8f4f"); R(c, x, y + 5, 3, 5, "#4fa861"); R(c, x + 7, y + 4, 3, 6, "#4fa861"); R(c, x + 4, y, 3, 4, "#4fa861"); R(c, x + 3, y + 6, 1, 3, "#2f6e3c");
+}
+function drawDesk(c, x, y, h) {
+  R(c, x + 8, y + 27, 32, 3, "rgba(0,0,0,.14)");
+  R(c, x + 8, y + 10, 32, 13, "#d9a566"); R(c, x + 8, y + 10, 32, 1, "#e8bd85"); R(c, x + 8, y + 23, 32, 4, "#a8743c");
+  R(c, x + 8, y + 27, 2, 3, "#7d5529"); R(c, x + 38, y + 27, 2, 3, "#7d5529");
+  R(c, x + 23, y + 10, 2, 3, "#555a66"); R(c, x + 20, y + 12, 8, 2, "#3f434d");
+  R(c, x + 16, y, 16, 11, "#2a2a33"); R(c, x + 17, y + 1, 14, 9, "#11131a");
+  R(c, x + 19, y + 16, 10, 3, "#eef0f3"); R(c, x + 20, y + 17, 8, 1, "#b8bcc4"); R(c, x + 31, y + 16, 2, 3, "#eef0f3");
+  R(c, x + 11, y + 14, 3, 4, ["#c8442b", "#3a6ea5", "#f6f6f2", "#e9c46a"][h % 4]); R(c, x + 14, y + 15, 1, 2, "#888");
+  if (h % 3 === 0) { R(c, x + 34, y + 12, 4, 5, "#f2d24b"); R(c, x + 35, y + 13, 2, 1, "#c9a92c"); }
+  if (h % 5 === 1) { R(c, x + 34, y + 14, 4, 3, "#b5653a"); R(c, x + 35, y + 11, 2, 3, "#4fa861"); }
+  drawChair(c, x, y, true);
+}
+function drawChair(c, x, y, full) {
+  if (full) { R(c, x + 22, y + 42, 4, 2, "#20232b"); R(c, x + 18, y + 31, 12, 9, "#454c5e"); }
+  R(c, x + 17, y + 37, 14, 5, "#2e3340"); R(c, x + 17, y + 37, 14, 1, "#3d4352");
+}
+
+function look(sid) {
+  const h = hash(sid);
+  return { hair: HAIRS[h % HAIRS.length], skin: SKINS[(h >>> 4) % SKINS.length],
+           shirt: `hsl(${(h >>> 8) % 360} 55% 52%)`, pants: (h >>> 20) % 2 ? "#2b3350" : "#3b3b44" };
+}
+function drawChar(fx, fy, dir, frame, L, sit) {
+  const x = Math.round(fx) - 5, y = Math.round(fy) - 14;
+  if (!sit) {
+    R(g, x + 1, y + 13, 8, 2, "rgba(0,0,0,.2)");
+    R(g, x + 2, y + 12, 2, frame === 1 ? 1 : 2, L.pants); R(g, x + 6, y + 12, 2, frame === 2 ? 1 : 2, L.pants);
+  } else if (dir !== "up") { R(g, x + 2, y + 12, 2, 3, L.pants); R(g, x + 6, y + 12, 2, 3, L.pants); }
+  R(g, x + 1, y + 7, 8, 5, L.shirt);
+  R(g, x, y + 8, 1, 3, L.shirt); R(g, x + 9, y + 8, 1, 3, L.shirt);
+  R(g, x, y + 11, 1, 1, L.skin); R(g, x + 9, y + 11, 1, 1, L.skin);
+  R(g, x + 1, y + 1, 8, 6, L.skin);
+  if (dir === "up") { R(g, x + 1, y, 8, 6, L.hair); R(g, x + 3, y + 6, 4, 1, L.skin); }
+  else {
+    R(g, x + 1, y, 8, 2, L.hair); R(g, x + 1, y + 2, 1, 2, L.hair); R(g, x + 8, y + 2, 1, 2, L.hair);
+    const e = dir === "left" ? -1 : dir === "right" ? 1 : 0;
+    R(g, x + 3 + e, y + 4, 1, 1, "#22222a"); R(g, x + 6 + e, y + 4, 1, 1, "#22222a");
+  }
+}
+function drawBubble(cx, top, kind) {
+  const x = Math.round(cx) - 5, y = Math.round(top);
+  R(g, x, y + 1, 11, 8, "#22222a"); R(g, x + 1, y, 9, 10, "#22222a"); R(g, x + 1, y + 1, 9, 8, "#fff"); R(g, x + 4, y + 10, 2, 1, "#22222a");
+  if (kind === "!") { R(g, x + 5, y + 2, 2, 4, "#e03a1e"); R(g, x + 5, y + 7, 2, 1, "#e03a1e"); }
+  else if (kind === "z") { R(g, x + 3, y + 2, 5, 1, "#5b6b8c"); R(g, x + 6, y + 3, 1, 1, "#5b6b8c"); R(g, x + 5, y + 4, 1, 1, "#5b6b8c"); R(g, x + 4, y + 5, 1, 1, "#5b6b8c"); R(g, x + 3, y + 6, 5, 1, "#5b6b8c"); }
+  else { const k = Math.floor(now * 3) % 4; for (let i = 0; i < 3; i++) if (i < k) R(g, x + 2 + i * 3, y + 5, 2, 2, "#24805a"); }
+}
+function drawScreen(cell, a, s) {
+  const x = cell.x + 17, y = cell.y + 1, st = s.state;
+  if (st === "working") {
+    R(g, x, y, 14, 9, "#0c2a21");
+    const tick = Math.floor(now * 4);
+    for (let j = 0; j < 4; j++) {
+      const r = rnd(a.h + tick + j);
+      R(g, x + 1 + (r > .7 ? 2 : 0), y + 1 + j * 2, 3 + Math.floor(r * 9), 1, r > .5 ? "#5fe0a0" : "#7ad7ff");
+    }
+  } else if (st === "blocked") {
+    R(g, x, y, 14, 9, Math.floor(now * 2) % 2 ? "#c8442b" : "#7a2216");
+    R(g, x + 6, y + 1, 2, 4, "#fff"); R(g, x + 6, y + 6, 2, 2, "#fff");
+  } else if (atDesk(a)) {
+    R(g, x, y, 14, 9, "#1b2438");
+    const p = now * 3 + a.h % 50, bx = Math.abs((p % 24) - 12), by = Math.abs(((p * .7) % 14) - 7);
+    R(g, x + bx, y + by, 2, 2, "#7ad7ff");
+  }
+}
+
+const atDesk = a => !a.path && a.at.kind === "desk";
+function outPath(p) {                          // от места до коридора
+  const cx = office.corridor;
+  if (p.kind === "desk") return [[p.px, p.y + 52], [cx, p.y + 52]];
+  if (p.kind === "seat") return [[p.x, p.walk], [cx, p.walk]];
+  return p.via ? [[p.x, p.y + p.via], [cx, p.y + p.via]] : [[cx, p.y]];
+}
+function go(a, dest) {
+  a.path = [...outPath(a.at), ...outPath(dest).reverse(), dest.kind === "desk" ? [dest.px, dest.py] : [dest.x, dest.y]];
+  if (dest.kind !== "desk") dest.taken = true;
+  a.dest = dest;
+}
+function pickFree(list, a) {
+  const free = list.filter(p => !p.taken);
+  return free.length ? free[Math.floor(rnd(a.h + Math.floor(now * 10)) * free.length)] : null;
+}
+function stepActor(a, s, dt) {
+  const meeting = s.talks && s.talks.length > 0;
+  const idle = s.state === "idle" && !calm && !meeting;
+  if (a.path) {
+    const [tx, ty] = a.path[0], dx = tx - a.x, dy = ty - a.y, d = Math.hypot(dx, dy);
+    const sp = (idle ? 26 : 60) * dt;
+    if (d > sp) {
+      a.x += dx / d * sp; a.y += dy / d * sp;
+      a.dir = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "left" : "right") : (dy < 0 ? "up" : "down");
+      return;
+    }
+    a.x = tx; a.y = ty; a.path.shift();
+    if (a.path.length) return;
+    a.path = null;
+    if (a.at.kind !== "desk") a.at.taken = false;
+    a.at = a.dest; a.dest = null; a.dir = a.at.dir || "up";
+    a.timer = a.at.kind === "desk" ? 14 + rnd(a.h + Math.floor(now)) * 30 : 8 + rnd(a.h + Math.floor(now)) * 12;
+    return;
+  }
+  const kind = a.at.kind;
+  if (meeting) {                               // общается с другой сессией: идет в переговорку
+    if (kind === "seat") return;
+    const p = pickFree(office.seats, a);
+    if (p) go(a, p); else if (kind !== "desk") go(a, a.cell);
+    return;
+  }
+  if (kind === "seat" || (kind === "spot" && !idle)) return go(a, a.cell);
+  if (!idle) return;
+  a.timer -= dt;
+  if (a.timer > 0) return;
+  if (kind === "spot") return go(a, a.cell);
+  const p = pickFree(office.spots, a);
+  if (p) go(a, p); else a.timer = 6;
+}
+
+function syncActors() {
+  buildOffice();
+  for (const s of sessions) {
+    if (actors.has(s.sessionId)) continue;
+    const a = { sid: s.sessionId, h: hash(s.sessionId), L: look(s.sessionId), dir: "up" };
+    seat(a, office.cells.get(s.sessionId));
+    actors.set(s.sessionId, a);
+  }
+  for (const [sid, a] of actors) if (!office.cells.has(sid)) {
+    if (a.at.kind !== "desk") a.at.taken = false;
+    if (a.dest && a.dest.kind !== "desk") a.dest.taken = false;
+    actors.delete(sid);
+  }
+}
+
+function fit() {
+  if (!office) return;
+  const dpr = window.devicePixelRatio || 1, box = $("floor");
+  const open = document.body.classList.contains("open") ? 440 : 0;
+  const k = Math.min((box.clientWidth - 24 - open) / office.W, (box.clientHeight - 24) / office.H);
+  scale = Math.max(1.5, Math.min(5, Math.floor(k * dpr) / dpr));
+  cv.width = Math.round(office.W * scale * dpr); cv.height = Math.round(office.H * scale * dpr);
+  cv.style.width = office.W * scale + "px"; cv.style.height = office.H * scale + "px";
+}
+addEventListener("resize", fit);
+
+function tag(text, wx, wy, s, dpr) {
+  const fs = 10 * dpr, k = scale * dpr, max = Math.max(6, Math.floor((CW * scale - 10) / 6.1));
+  if (text.length > max) text = text.slice(0, max - 1) + "…";
+  g.font = `600 ${fs}px ui-monospace, "SF Mono", Menlo, monospace`;
+  const w = g.measureText(text).width + 14 * dpr, h = 14 * dpr, x = Math.round(wx * k - w / 2), y = Math.round(wy * k);
+  const sel = s.sessionId === selected, hov = s.sessionId === hover;
+  g.fillStyle = sel ? "#f2d24b" : hov ? "#ffffff" : "rgba(24,24,32,.82)";
+  g.fillRect(x, y, w, h);
+  g.fillStyle = STATE_COLOR[stateClass(s.state)];
+  g.fillRect(x + 3 * dpr, y + 5 * dpr, 4 * dpr, 4 * dpr);
+  g.fillStyle = sel || hov ? "#1a1a22" : "#f4f1ea";
+  g.textBaseline = "middle"; g.fillText(text, x + 10 * dpr, y + h / 2 + dpr * .5);
+}
+
+let last = performance.now();
+function frame(t) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.1, (t - last) / 1000); last = t; now = t / 1000;
+  if (!office) return;
+  const dpr = window.devicePixelRatio || 1, k = scale * dpr;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(bg, 0, 0, cv.width, cv.height);
+  g.setTransform(k, 0, 0, k, 0, 0);
+  const live = sessions.map(s => [s, actors.get(s.sessionId)]).filter(p => p[1]);
+  for (const [s, a] of live) { stepActor(a, s, dt); drawScreen(a.cell, a, s); }
+  drawLinks(live);
+  live.sort((p, q) => p[1].y - q[1].y);
+  for (const [s, a] of live) {
+    const st = stateClass(s.state);
+    if (atDesk(a)) {
+      const c = a.cell, turned = st === "blocked";
+      const bob = st === "working" && Math.floor(now * 6 + a.h) % 2 ? 1 : 0;
+      drawChar(a.x, a.y, turned ? "down" : "up", 0, a.L, true);
+      if (st === "working") { R(g, a.x - 5, a.y - 8 - bob, 1, 2, a.L.skin); R(g, a.x + 4, a.y - 7 - (1 - bob), 1, 2, a.L.skin); }
+      if (!turned) drawChair(g, c.x, c.y, false);
+      if (st === "blocked") drawBubble(a.x, a.y - 27 - (Math.floor(now * 4) % 2), "!");
+      else if (st === "working") drawBubble(a.x + 13, a.y - 24, ".");
+      else if (st === "idle") drawBubble(a.x + 13, a.y - 24 - (Math.floor(now * 1.5) % 2), "z");
+    } else {
+      const walking = !!a.path, p = a.at;
+      drawChar(a.x, a.y, a.dir, walking ? 1 + Math.floor(now * 7) % 2 : 0, a.L, !walking && p.sit);
+      if (!walking && p.kind === "seat") {
+        if (p.chair) { R(g, p.x - 7, p.y - 6, 14, 5, "#2e3340"); R(g, p.x - 7, p.y - 6, 14, 1, "#3d4352"); }
+        if (Math.floor(now * .6 + office.seats.indexOf(p) * .7) % 2) drawBubble(a.x + 12, a.y - (p.chair ? 30 : 26), ".");
+      }
+    }
+    const bots = (s.subagents || []).filter(b => b.active).slice(0, 3);   // работающие субагенты у стола
+    bots.forEach((b, i) => drawBot(a.cell.x + 36 + i * 6, a.cell.y + 34 + (i % 2) * 5, hash(b.id)));
+    if (s.sessionId === selected || s.sessionId === hover) {
+      const b = box(a), col = s.sessionId === selected ? "#f2d24b" : "#fff";
+      for (const [px, py, sx, sy] of [[b.x, b.y, 1, 1], [b.x + b.w, b.y, -1, 1], [b.x, b.y + b.h, 1, -1], [b.x + b.w, b.y + b.h, -1, -1]]) {
+        R(g, sx > 0 ? px : px - 5, sy > 0 ? py : py - 1, 5, 1, col); R(g, sx > 0 ? px : px - 1, sy > 0 ? py : py - 5, 1, 5, col);
+      }
+    }
+  }
+  if (hoverDesk) {                             // подсветка свободного стола и знак «+»
+    const d = hoverDesk.d, b = Math.floor(now * 3) % 2;
+    R(g, d.x + 20, d.y + 31 - b, 8, 8, "#f2d24b"); R(g, d.x + 23, d.y + 32 - b, 2, 6, "#1a1a22"); R(g, d.x + 21, d.y + 34 - b, 6, 2, "#1a1a22");
+  }
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.font = `700 ${9 * dpr}px ui-monospace, "SF Mono", Menlo, monospace`; g.textBaseline = "middle";
+  for (const z of office.zones) {
+    const text = z.name.length > 26 ? z.name.slice(0, 25) + "…" : z.name;
+    const w = g.measureText(text).width + 10 * dpr, x = Math.round((z.x + 4) * k), y = Math.round(z.y * k - 13 * dpr);
+    z.sign = { x: x / dpr, y: y / dpr, w: w / dpr, h: 13 };
+    g.fillStyle = z === hoverZone ? "#f2d24b" : "#2b2823"; g.fillRect(x, y, w, 13 * dpr);
+    g.fillStyle = z === hoverZone ? "#1a1a22" : "#f4f1ea"; g.fillText(text, x + 5 * dpr, y + 7 * dpr);
+  }
+  for (const [s, a] of live)
+    atDesk(a) ? tag((s.parent ? "↳ " : "") + s.name, a.cell.x + 24, a.cell.y + 45, s, dpr) : tag(s.name, a.x, a.y - 23, s, dpr);
+  const x = Math.round((office.LX + 24) * k), y = Math.round((office.RY + 7) * k);
+  g.font = `700 ${9 * dpr}px ui-monospace, "SF Mono", Menlo, monospace`;
+  const w = g.measureText("Переговорка").width + 10 * dpr;
+  g.fillStyle = "#2b2823"; g.fillRect(x, y, w, 13 * dpr);
+  g.fillStyle = "#f4f1ea"; g.fillText("Переговорка", x + 5 * dpr, y + 7 * dpr);
+}
+function drawBot(x, y, h) {                    // маленький помощник: субагент
+  R(g, x, y + 7, 5, 1, "rgba(0,0,0,.2)");
+  R(g, x + 2, y - 2, 1, 2, "#8a8d94"); R(g, x + 2, y - 3, 1, 1, Math.floor(now * 3 + h) % 2 ? "#ff6b4d" : "#f2d24b");
+  R(g, x, y, 5, 4, "#dfe3ea"); R(g, x + 1, y + 1, 1, 1, "#24805a"); R(g, x + 3, y + 1, 1, 1, "#24805a");
+  R(g, x, y + 4, 5, 3, `hsl(${h % 360} 50% 55%)`);
+  R(g, x + (Math.floor(now * 5 + h) % 2 ? -1 : 5), y + 4, 1, 2, "#8a8d94");
+}
+function drawLinks(live) {                     // пунктир от родителя к дочерней сессии
+  const off = Math.floor(now * 8) % 6;
+  for (const [s] of live) {
+    const pc = office.cells.get(s.parent), cc = office.cells.get(s.sessionId);
+    if (!pc || !cc) continue;
+    const hot = [s.sessionId, s.parent].some(id => id === selected || id === hover);
+    const col = hot ? "#fff3a8" : "#f2d24b", py = pc.y + CH - 2, cy = cc.y + CH - 2, vx = cc.x + 2;
+    const pts = [[pc.x + 24, py], [vx, py], [vx, cy], [cc.x + 12, cy]];
+    let n = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const [x0, y0] = pts[i], [x1, y1] = pts[i + 1], len = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+      const sx = Math.sign(x1 - x0), sy = Math.sign(y1 - y0);
+      for (let j = 0; j < len; j++, n++) if ((n - off + 600) % 6 < 3) R(g, x0 + sx * j, y0 + sy * j, 1, 1, col);
+    }
+    R(g, pc.x + 22, py - 2, 4, 4, col); R(g, pc.x + 23, py - 1, 2, 2, "#2b2823");
+    R(g, cc.x + 12, cy - 2, 1, 5, col); R(g, cc.x + 13, cy - 1, 1, 3, col); R(g, cc.x + 14, cy, 1, 1, col);
+  }
+}
+function box(a) {
+  return atDesk(a) ? { x: a.cell.x + 2, y: a.cell.y - 2, w: CW - 4, h: CH - 2 } : { x: a.x - 9, y: a.y - 18, w: 18, h: 22 };
+}
+function pick(e) {
+  if (!office) return null;
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  let found = null;
+  for (const a of actors.values()) {
+    const b = box(a);
+    if (x >= b.x && x <= b.x + b.w && y >= b.y - (atDesk(a) ? 0 : 8) && y <= b.y + b.h) { found = a.sid; if (!atDesk(a)) break; }
+  }
+  return found;
+}
+let hoverZone = null;
+function pickZone(e) {
+  if (!office) return null;
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  return office.zones.find(z => z.sign && x >= z.sign.x && x <= z.sign.x + z.sign.w && y >= z.sign.y - 2 && y <= z.sign.y + z.sign.h + 2) || null;
+}
+/* Плавающее поле для переименования: Enter сохраняет, Esc отменяет, пустое имя возвращает исходное. */
+function rename(rect, value, hint, type, key) {
+  const box = $("rename");
+  box.hidden = false; box.value = value; box.placeholder = hint;
+  box.style.left = Math.max(8, Math.min(rect.left, innerWidth - 300)) + "px"; box.style.top = rect.top - 4 + "px";
+  box.focus(); box.select();
+  let done = false;
+  const finish = async save => {
+    if (done) return; done = true;
+    box.hidden = true; box.onkeydown = box.onblur = null;
+    if (!save || box.value.trim() === value) return;
+    try { await api("/api/names", { type, key, name: box.value.trim() }); officeKey = ""; await tick(); }
+    catch (e) { $("status").textContent = "Не удалось переименовать: " + e.message; }
+  };
+  box.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); };
+  box.onblur = () => finish(true);
+}
+let hoverDesk = null;
+function pickDesk(e) {                         // свободный стол в зоне
+  if (!office) return null;
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  for (const z of office.zones) for (const d of z.desks)
+    if (!d.sid && x >= d.x + 4 && x <= d.x + CW - 4 && y >= d.y && y <= d.y + CH - 10) return { d, z };
+  return null;
+}
+cv.addEventListener("mousemove", e => {
+  hoverZone = pickZone(e);
+  hover = hoverZone ? null : pick(e);
+  hoverDesk = hoverZone || hover ? null : pickDesk(e);
+  cv.style.cursor = hoverZone ? "text" : hover || hoverDesk ? "pointer" : "default";
+  if (hoverDesk) { $("status").textContent = `Свободный стол в группе «${hoverDesk.z.name}» · кликните, чтобы посадить нового агента`; return; }
+  if (hoverZone) { $("status").textContent = `Группа «${hoverZone.name}» · ${hoverZone.cwd} · кликните, чтобы переименовать`; return; }
+  const s = sessions.find(x => x.sessionId === hover);
+  const bots = s ? (s.subagents || []).filter(b => b.active).length : 0;
+  $("status").textContent = s ? `${s.name} · ${LABEL[s.state] || s.state}${bots ? " · субагентов: " + bots : ""}${s.now ? " · " + s.now.split("\n")[0] : ""}` : "Кликните по агенту, чтобы открыть его сессию";
+});
+cv.addEventListener("mouseleave", () => { hover = null; hoverZone = null; hoverDesk = null; });
+cv.addEventListener("click", e => {
+  const z = pickZone(e);
+  if (z) {
+    const r = cv.getBoundingClientRect();
+    return rename({ left: r.left + z.sign.x, top: r.top + z.sign.y }, z.folder ? z.name : "", "Название группы (" + (z.folder || z.name) + ")", "group", z.cwd);
+  }
+  const sid = pick(e);
+  if (sid) return select(sid);
+  const free = pickDesk(e);
+  if (free) openNew(free.z.cwd);
+});
+requestAnimationFrame(frame);
+
+function renderFloor() {
+  const count = { working: 0, blocked: 0, idle: 0 };
+  sessions.forEach(s => { if (s.state in count) count[s.state]++; });
+  $("tally").replaceChildren(...[["working", "работают"], ["blocked", "ждут вас"], ["idle", "свободны"]].map(([k, t]) => {
+    const span = el("span", k);
+    span.append(el("span", "dot"), el("b", "", String(count[k])), " " + t);
+    return span;
+  }));
+  syncActors();
+  renderTree();
+  if (!sessions.length) $("status").textContent = "В офисе пусто: ни одной запущенной сессии.";
+}
+
+function renderPanelHead() {
+  const s = sessions.find(x => x.sessionId === selected);
+  if (!s) {
+    $("p-state").textContent = "сессия завершилась";
+    $("p-rel").replaceChildren();
+    $("p-kind").textContent = "";
+    $("p-focus").disabled = true;
+    $("form").hidden = true; $("cant").hidden = true;
+    return;
+  }
+  $("p-name").textContent = s.name;
+  $("p-orig").textContent = s.origName ? "исходное название: " + s.origName : "";
+  renderRel(s);
+  const st = $("p-state");
+  st.replaceChildren(el("span", "dot " + stateClass(s.state)), LABEL[s.state] || s.state);
+  $("p-kind").textContent = (s.kind === "background" ? "фоновая" : "в терминале") +
+    (s.lastAt ? " · активность " + ago(s.lastAt) : "");
+  $("p-cwd").textContent = (s.folder ? "группа «" + s.project + "» · " : "") + s.cwd;
+  $("p-focus").disabled = false;
+  $("p-focus").textContent = s.kind === "background" ? "Подключиться в новом окне" : "Перейти к вкладке терминала";
+  $("form").hidden = !s.canSend;
+  $("cant").hidden = s.canSend;
+  $("cant").textContent = s.kind === "background"
+    ? "Фоновой сессии со страницы писать нельзя. Кнопка выше откроет ее в окне терминала."
+    : "Агент ждет вашего решения в терминале. Перейдите к вкладке, чтобы ответить.";
+}
+
+const short = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
+function sessionLink(sid) {
+  const s = sessions.find(x => x.sessionId === sid), b = el("button", "", s ? short(s.name, 34) : "завершенная сессия");
+  if (s) b.onclick = () => select(sid);
+  return b;
+}
+function renderRel(s) {
+  const box = $("p-rel"), rows = [];
+  const line = (label, ...nodes) => { const d = el("div", "", label + " "); nodes.forEach((n, i) => d.append(i ? ", " : "", n)); rows.push(d); };
+  if (s.parent) line("Запущен из:", sessionLink(s.parent));
+  else if (s.orphan) rows.push(el("div", "", "Ответвлен от сессии, которой уже нет в офисе"));
+  const kids = sessions.filter(x => x.parent === s.sessionId);
+  if (kids.length) line("Запустил сессии:", ...kids.map(k => sessionLink(k.sessionId)));
+  if (s.talks && s.talks.length) line("Сейчас общается с:", ...s.talks.map(sessionLink));
+  for (const b of s.subagents || []) {
+    const d = el("div", b.active ? "act-on" : "", (b.active ? "● " : "○ ") + "субагент " + b.name + (b.description ? ": " + short(b.description, 70) : ""));
+    d.title = b.description; rows.push(d);
+  }
+  box.replaceChildren(...rows);
+}
+function renderTree() {
+  const tree = $("tree");
+  if (tree.hidden) return;
+  const ids = new Set(sessions.map(s => s.sessionId)), rows = [];
+  const add = (s, prefix, last, root) => {
+    const b = el("button", "row");
+    b.append(el("span", "lines", root ? "" : prefix + (last ? "└─ " : "├─ ")), el("span", "dot " + stateClass(s.state)), short(s.name, 38));
+    if (s.orphan) b.append(el("span", "hint", "  (родитель завершен)"));
+    if (s.talks && s.talks.length) b.append(el("span", "hint", "  ⇄ в переговорке"));
+    b.onclick = () => select(s.sessionId);
+    rows.push(b);
+    const pre = root ? "" : prefix + (last ? "   " : "│  ");
+    const kids = sessions.filter(x => x.parent === s.sessionId), bots = (s.subagents || []).filter(x => x.active);
+    bots.forEach((x, i) => {
+      const d = el("div", "sub");
+      d.append(el("span", "lines", pre + (i === bots.length - 1 && !kids.length ? "└─ " : "├─ ")), "субагент " + x.name + (x.description ? ": " + short(x.description, 30) : ""));
+      rows.push(d);
+    });
+    kids.forEach((k, i) => add(k, pre, i === kids.length - 1, false));
+  };
+  sessions.filter(s => !ids.has(s.parent)).forEach(s => add(s, "", true, true));
+  if (!rows.length) rows.push(el("div", "hint", "Сессий нет"));
+  tree.replaceChildren(...rows);
+}
+$("treebtn").onclick = () => {
+  const tree = $("tree");
+  tree.hidden = !tree.hidden;
+  $("treebtn").setAttribute("aria-expanded", String(!tree.hidden));
+  renderTree();
+};
+
+function renderFeed(items) {
+  const key = JSON.stringify(items);
+  if (key === feedKey) return;
+  feedKey = key;
+  const feed = $("feed");
+  const stick = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+  if (!items.length) { feed.replaceChildren(el("div", "none", "Журнал сессии пока пуст.")); return; }
+  feed.replaceChildren(...items.map(m => {
+    const d = el("div", "msg " + m.role, m.text);
+    if (m.role === "tool") d.title = m.text;
+    if (m.role === "assistant" && m.text.length > 900) {
+      d.classList.add("long");
+      d.onclick = () => d.classList.remove("long");
+    }
+    return d;
+  }));
+  if (stick) feed.scrollTop = feed.scrollHeight;
+}
+
+async function loadFeed() {
+  if (!selected) return;
+  const sid = selected;
+  try {
+    const items = await api(`/api/sessions/${sid}/feed`);
+    if (sid === selected) renderFeed(items);
+  } catch (e) {}
+}
+
+function select(sid) {
+  selected = sid; feedKey = "";
+  $("feed").replaceChildren();
+  note("");
+  document.body.classList.add("open");
+  renderPanelHead(); fit();
+  const a = actors.get(sid), box = $("floor");
+  if (a) setTimeout(() => { fit(); const ax = cv.offsetLeft + a.x * scale; if (ax > box.scrollLeft + box.clientWidth - 470) box.scrollLeft = ax - (box.clientWidth - 452) / 2; }, 220);
+  loadFeed().then(() => { $("feed").scrollTop = $("feed").scrollHeight; });
+}
+function closePanel() {
+  selected = null;
+  document.body.classList.remove("open");
+  setTimeout(fit, 220);
+}
+function note(text, err) {
+  $("p-note").textContent = text;
+  $("p-note").className = "note" + (err ? " err" : "");
+}
+
+/* ---------- новая сессия ---------- */
+function openNew(cwd, prompt) {
+  const sel = $("n-cwd"), seen = new Map();
+  sessions.forEach(s => seen.set(s.cwd, s.project));
+  sel.replaceChildren(...[...seen].map(([path, name]) => { const o = el("option", "", name + "  ·  " + path); o.value = path; return o; }));
+  const other = el("option", "", "Другая папка…"); other.value = ""; sel.append(other);
+  sel.value = cwd && seen.has(cwd) ? cwd : seen.size ? sel.options[0].value : "";
+  $("n-path").hidden = sel.value !== ""; $("n-path").value = "";
+  $("n-name").value = ""; $("n-prompt").value = prompt || ""; $("n-err").textContent = "";
+  $("newdlg").showModal();
+  $("n-prompt").focus();
+}
+$("n-cwd").onchange = () => { $("n-path").hidden = $("n-cwd").value !== ""; if (!$("n-path").hidden) $("n-path").focus(); };
+$("newbtn").onclick = () => openNew(selected && (sessions.find(s => s.sessionId === selected) || {}).cwd);
+async function startSession(cwd, mode, name, prompt) {
+  await api("/api/sessions/new", { cwd, mode, name, prompt });
+  setTimeout(tick, 1500); setTimeout(tick, 5000);
+}
+$("newform").onsubmit = async e => {
+  if (e.submitter && e.submitter.value === "cancel") return;
+  e.preventDefault();
+  const mode = document.querySelector('input[name="n-mode"]:checked').value;
+  $("n-go").disabled = true; $("n-err").textContent = "";
+  try {
+    await startSession($("n-cwd").value || $("n-path").value, mode, $("n-name").value, $("n-prompt").value);
+    $("newdlg").close();
+    $("status").textContent = mode === "bg" ? "Фоновая сессия запущена, агент появится в офисе через несколько секунд." : "Открыл новое окно iTerm2 с сессией.";
+  } catch (err) { $("n-err").textContent = err.message; }
+  $("n-go").disabled = false;
+};
+
+/* ---------- команды в чате ---------- */
+const COMMANDS = [
+  ["/new", "задача", "офис: новая фоновая сессия в этой же папке", true],
+  ["/term", "", "офис: перейти к вкладке терминала", true],
+  ["/name", "название", "офис: свое название сессии (пусто: вернуть исходное)", true],
+  ["/stop", "", "офис: прервать текущий ход агента (Esc)", true],
+  ["/clear", "", "сессия: начать с чистого контекста"],
+  ["/compact", "", "сессия: сжать историю"],
+  ["/context", "", "сессия: показать заполнение контекста"],
+  ["/rename", "имя", "сессия: переименовать саму сессию Claude Code"],
+  ["/model", "модель", "сессия: сменить модель"],
+  ["/effort", "уровень", "сессия: сменить уровень усилий"],
+];
+let cmdIndex = 0;
+function showCommands() {
+  const v = $("text").value, box = $("cmds");
+  const list = /^\/\S*$/.test(v) ? COMMANDS.filter(c => c[0].startsWith(v)) : [];
+  box.hidden = !list.length;
+  if (!list.length) return [];
+  cmdIndex = Math.min(cmdIndex, list.length - 1);
+  box.replaceChildren(...list.map((c, i) => {
+    const d = el("div", i === cmdIndex ? "on" : "");
+    d.append(el("b", "", c[0] + (c[1] ? " <" + c[1] + ">" : "")), el("span", "", c[2]));
+    d.onmousedown = e => { e.preventDefault(); takeCommand(c); };
+    return d;
+  }));
+  return list;
+}
+function takeCommand(c) {
+  $("text").value = c[0] + (c[1] ? " " : "");
+  $("cmds").hidden = true; $("text").focus();
+  if (!c[1]) $("form").requestSubmit();
+}
+async function officeCommand(text) {          // true, если команду выполнил сам офис
+  const m = text.match(/^\/(new|term|name|stop)(?:\s+([\s\S]*))?$/);
+  if (!m) return false;
+  const s = sessions.find(x => x.sessionId === selected), arg = (m[2] || "").trim();
+  if (m[1] === "new") {
+    if (!arg) { openNew(s.cwd); return true; }
+    await startSession(s.cwd, "bg", "", arg); note("Фоновая сессия запущена");
+  } else if (m[1] === "term") { await api(`/api/sessions/${selected}/focus`, {}); note("Готово"); }
+  else if (m[1] === "stop") { await api(`/api/sessions/${selected}/interrupt`, {}); note("Отправил Esc"); }
+  else { await api("/api/names", { type: "session", key: s.key, name: arg }); officeKey = ""; await tick(); note(arg ? "Переименовано" : "Название сброшено"); }
+  return true;
+}
+$("text").addEventListener("input", () => { cmdIndex = 0; showCommands(); });
+$("text").addEventListener("blur", () => { $("cmds").hidden = true; });
+
+$("close").onclick = closePanel;
+$("p-rename").onclick = () => {
+  const s = sessions.find(x => x.sessionId === selected);
+  if (!s) return;
+  const r = $("p-name").getBoundingClientRect();
+  rename({ left: r.left, top: r.top }, s.origName ? s.name : "", "Название сессии (" + short(s.origName || s.name, 30) + ")", "session", s.key);
+};
+document.addEventListener("keydown", e => { if (e.key === "Escape" && selected && $("rename").hidden && !$("newdlg").open) closePanel(); });
+$("p-focus").onclick = async () => {
+  note("Открываю…");
+  try { await api(`/api/sessions/${selected}/focus`, {}); note("Готово"); }
+  catch (e) { note(e.message, true); }
+};
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  $("sendbtn").disabled = true; $("cmds").hidden = true;
+  try {
+    if (!(await officeCommand(text))) {
+      await api(`/api/sessions/${selected}/send`, { text });
+      note("Отправлено");
+      setTimeout(loadFeed, 800);
+    }
+    $("text").value = "";
+  } catch (err) { note(err.message, true); }
+  $("sendbtn").disabled = false;
+};
+$("text").addEventListener("keydown", e => {
+  const list = $("cmds").hidden ? [] : showCommands();
+  if (list.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault(); cmdIndex = (cmdIndex + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length; showCommands(); return;
+  }
+  if (list.length && (e.key === "Tab" || (e.key === "Enter" && $("text").value !== list[cmdIndex][0]))) { e.preventDefault(); takeCommand(list[cmdIndex]); return; }
+  if (e.key === "Escape" && list.length) { e.stopPropagation(); $("cmds").hidden = true; return; }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); }
+});
+
+async function tick() {
+  try {
+    sessions = await api("/api/sessions");
+    renderFloor();
+    if (selected) renderPanelHead();
+  } catch (e) {
+    $("tally").textContent = TOKEN && !/403|forbidden|bad token/.test(e.message)
+      ? "Сервер не отвечает. Перезапустите server.py."
+      : "Нет доступа. Откройте ссылку, которую сервер напечатал при запуске (или запустите его с --open).";
+  }
+  loadFeed();
+}
+function tokens(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(2).replace(".", ",") + " млрд";
+  if (n >= 1e6) return (n / 1e6).toFixed(1).replace(".", ",") + " млн";
+  if (n >= 1e3) return Math.round(n / 1e3) + " тыс";
+  return String(n);
+}
+const money = n => "$" + n.toLocaleString("ru-RU", { minimumFractionDigits: n < 100 ? 2 : 0, maximumFractionDigits: n < 100 ? 2 : 0 });
+async function loadUsage() {
+  let u;
+  try { u = await api("/api/usage"); } catch (e) { return; }
+  const full = n => n.toLocaleString("ru-RU");
+  $("usage").replaceChildren(...[["day", "Сегодня"], ["week", "7 дней"], ["month", "30 дней"]].map(([k, t]) => {
+    const r = u[k], chip = el("div", "chip");
+    chip.append(el("span", "", t + " "), el("b", "", tokens(r.total)), el("i", "", money(r.usd)));
+    chip.title = `${t}: ${full(r.total)} токенов\nввод ${full(r.input)}\nвывод ${full(r.output)}\nзапись в кеш ${full(r.cacheWrite)}\nчтение кеша ${full(r.cacheRead)}\n` +
+      `${money(r.usd)} по ценам API` + (r.unpriced ? `\nбез цены: ${full(r.unpriced)} токенов` : "") +
+      "\nТолько сессии Claude Code на этом Mac";
+    return chip;
+  }));
+}
+tick();
+setInterval(tick, 3000);
+loadUsage();
+setInterval(loadUsage, 60000);
+</script>
+</body>
+</html>

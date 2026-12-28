@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""Офис агентов: локальная страница со всеми запущенными сессиями Claude Code.
+
+Только стандартная библиотека. Слушает 127.0.0.1, наружу не публикуется.
+Запуск: python3 server.py [--port 7717] [--open]
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import webbrowser
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECTS = os.path.expanduser("~/.claude/projects")
+CLAUDE = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+TOKEN = secrets.token_urlsafe(24)
+TAIL_BYTES = 1_500_000
+SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+BG_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+TAG_RE = re.compile(
+    r"<(system-reminder|local-command-caveat|command-message|command-args|"
+    r"local-command-stdout|task-notification)>.*?</\1>",
+    re.S,
+)
+CMD_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
+
+NAMES_FILE = os.path.expanduser("~/.config/agent-office/names.json")
+_names_lock = threading.Lock()
+_lock = threading.Lock()
+_sessions_cache: tuple[float, list] = (0.0, [])
+_feed_cache: dict[str, tuple[tuple, list]] = {}
+_links_cache: dict[str, list] = {}       # sid -> [(время, адрес или имя собеседника)]
+PEER_IN_RE = re.compile(r'<cross-session-message from="([^"]*)"(?: from-name="([^"]*)")?')
+SOCK_RE = re.compile(r"/(\d+)\.sock$")
+TALK_WINDOW = 10 * 60                    # сколько секунд после сообщения агенты «на встрече»
+SUBAGENT_WINDOW = 15 * 60
+_path_cache: dict[str, str] = {}
+
+
+def run(cmd: list[str], timeout: float = 10) -> str:
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        ).stdout
+    except (subprocess.SubprocessError, OSError):
+        return ""
+
+
+# ---------- свои названия сессий и групп ----------
+
+def load_names() -> dict:
+    try:
+        with open(NAMES_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        d = {}
+    return {"sessions": dict(d.get("sessions") or {}), "groups": dict(d.get("groups") or {})}
+
+
+def save_names(d: dict) -> None:
+    os.makedirs(os.path.dirname(NAMES_FILE), exist_ok=True)
+    tmp = NAMES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, NAMES_FILE)
+
+
+def session_key(raw: dict) -> str:
+    """Ключ, который переживает /clear: id фоновой сессии или pid с временем запуска."""
+    if raw.get("kind") == "background" and raw.get("id"):
+        return f"bg:{raw['id']}"
+    return f"pid:{raw.get('pid')}:{raw.get('startedAt')}"
+
+
+def set_name(kind: str, key: str, name: str) -> tuple[int, dict]:
+    global _sessions_cache
+    name = " ".join("".join(ch for ch in name if ch.isprintable()).split())[:80]
+    if kind not in ("session", "group") or not key or len(key) > 600:
+        return 400, {"error": "Не понял, что переименовать."}
+    with _names_lock:
+        d = load_names()
+        book = d["sessions" if kind == "session" else "groups"]
+        if name:
+            book[key] = {"name": name, "seen": time.time()} if kind == "session" else name
+        else:
+            book.pop(key, None)
+        cutoff = time.time() - 30 * 86400        # забываем названия давно закрытых сессий
+        d["sessions"] = {k: v for k, v in d["sessions"].items() if v.get("seen", 0) > cutoff}
+        try:
+            save_names(d)
+        except OSError as e:
+            return 500, {"error": f"Не удалось сохранить: {e}"}
+    with _lock:
+        _sessions_cache = (0.0, [])
+    return 200, {"ok": True}
+
+
+def touch_names(keys: set) -> None:
+    """Раз в сутки отмечаем, что названная сессия еще жива."""
+    with _names_lock:
+        d = load_names()
+        stale = [k for k in keys if k in d["sessions"] and time.time() - d["sessions"][k].get("seen", 0) > 86400]
+        if not stale:
+            return
+        for k in stale:
+            d["sessions"][k]["seen"] = time.time()
+        try:
+            save_names(d)
+        except OSError:
+            pass
+
+
+# ---------- сессии ----------
+
+def list_sessions() -> list[dict]:
+    global _sessions_cache
+    with _lock:
+        ts, cached = _sessions_cache
+        if time.time() - ts < 2:
+            return cached
+    try:
+        raw = json.loads(run([CLAUDE, "agents", "--json"]) or "[]")
+    except json.JSONDecodeError:
+        raw = []
+    out = []
+    names = load_names()
+    for s in raw:
+        sid = s.get("sessionId") or ""
+        if not SID_RE.match(sid):
+            continue
+        kind = s.get("kind") or "interactive"
+        state = s.get("state") or s.get("status") or "unknown"
+        if state == "busy":
+            state = "working"
+        feed = read_feed(sid)
+        cwd = s.get("cwd") or ""
+        key = session_key(s)
+        orig = s.get("name") or sid[:8]
+        folder = os.path.basename(cwd.rstrip("/")) or cwd
+        alias = (names["sessions"].get(key) or {}).get("name")
+        out.append({
+            "sessionId": sid,
+            "key": key,
+            "name": alias or orig,
+            "origName": orig if alias else None,
+            "cwd": cwd,
+            "project": names["groups"].get(cwd) or folder,
+            "folder": folder if names["groups"].get(cwd) else None,
+            "kind": kind,
+            "state": state,
+            "startedAt": s.get("startedAt"),
+            "lastAt": feed[-1]["ts"] if feed else None,
+            "now": feed[-1]["text"][:160] if feed else "",
+            "nowRole": feed[-1]["role"] if feed else "",
+            "canSend": kind == "interactive" and state in ("idle", "working"),
+            "subagents": subagents(sid),
+        })
+    touch_names({s["key"] for s in out})
+    resolve_parents(out)
+    resolve_talks(out, raw)
+    with _lock:
+        _sessions_cache = (time.time(), out)
+        _raw_by_sid.clear()
+        _raw_by_sid.update({s["sessionId"]: s for s in raw if s.get("sessionId")})
+    return out
+
+
+_raw_by_sid: dict[str, dict] = {}
+
+
+def raw_session(sid: str) -> dict | None:
+    list_sessions()
+    with _lock:
+        return _raw_by_sid.get(sid)
+
+
+# ---------- кто кого запустил ----------
+
+SAME_SESSION = ("clear", "compact", "resume")    # та же сессия под новым id
+_derived_cache: dict[str, tuple[float, list]] = {}
+_pid_cache: tuple[float, dict] = (0.0, {})
+
+
+def derived_from(sid: str, live: bool) -> list[tuple[str, str]]:
+    """Записи derived-from из журнала: [(id прежней сессии, каким образом)]."""
+    hit = _derived_cache.get(sid)
+    if hit and (not live or time.time() - hit[0] < 300):
+        return hit[1]
+    out: list[tuple[str, str]] = []
+    path = transcript_path(sid)
+    if path:
+        try:
+            with open(path, "rb") as f:
+                for line in f:
+                    if b'"type":"derived-from"' not in line:
+                        continue
+                    try:
+                        for x in json.loads(line).get("sessions") or []:
+                            t = (str(x.get("id")), str(x.get("via")))
+                            if t not in out:
+                                out.append(t)
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+        except OSError:
+            pass
+    _derived_cache[sid] = (time.time(), out)
+    return out
+
+
+def lineage(sid: str, follow: tuple) -> tuple[set, list]:
+    """Все прежние id этой сессии и id сессий, от которых она была ответвлена."""
+    ids, spawns, queue = {sid}, [], [sid]
+    while queue and len(ids) < 200:
+        cur = queue.pop(0)
+        for old, via in derived_from(cur, cur == sid):
+            if via in follow:
+                if old not in ids:
+                    ids.add(old)
+                    queue.append(old)
+            elif via not in SAME_SESSION and old not in spawns:
+                spawns.append(old)
+    return ids, spawns
+
+
+def resolve_parents(sessions: list[dict]) -> None:
+    identity = {s["sessionId"]: lineage(s["sessionId"], SAME_SESSION)[0] for s in sessions}
+    for s in sessions:
+        s["parent"], s["orphan"] = None, False
+        spawns = lineage(s["sessionId"], ("clear", "compact"))[1]
+        if not spawns:
+            continue
+        # родитель: живая сессия, в чьей истории есть исходный id и которая запущена раньше
+        cands = [p for p in sessions if p is not s
+                 and identity[p["sessionId"]] & set(spawns)
+                 and (p.get("startedAt") or 0) < (s.get("startedAt") or 0)]
+        if cands:
+            s["parent"] = max(cands, key=lambda p: p.get("startedAt") or 0)["sessionId"]
+        else:
+            s["orphan"] = True
+
+
+def subagents(sid: str) -> list[dict]:
+    path = transcript_path(sid)
+    if not path:
+        return []
+    out = []
+    now = time.time()
+    for meta in glob.glob(os.path.join(path[:-6], "subagents", "agent-*.meta.json")):
+        log = meta[:-10] + ".jsonl"
+        try:
+            mtime = os.path.getmtime(log)
+            if now - mtime > SUBAGENT_WINDOW:
+                continue
+            with open(meta, encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        out.append({
+            "id": os.path.basename(log)[6:-6],
+            "name": str(m.get("name") or m.get("agentType") or "агент")[:60],
+            "description": str(m.get("description") or "")[:140],
+            "active": not m.get("finished") and now - mtime < 180,
+            "at": mtime,
+        })
+    out.sort(key=lambda a: a["at"])
+    return out[-8:]
+
+
+def pid_sessions() -> dict[str, str]:
+    """pid процесса -> sessionId, из реестра ~/.claude/sessions."""
+    global _pid_cache
+    ts, cached = _pid_cache
+    if time.time() - ts < 5:
+        return cached
+    out = {}
+    for p in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            out[str(d.get("pid"))] = str(d.get("sessionId"))
+        except (OSError, json.JSONDecodeError):
+            pass
+    _pid_cache = (time.time(), out)
+    return out
+
+
+def resolve_talks(sessions: list[dict], raw: list[dict]) -> None:
+    by_pid = pid_sessions()
+    live = {s["sessionId"] for s in sessions}
+    by_name: dict[str, str] = {}
+    for r in raw:
+        for key in (r.get("name"), r.get("id")):
+            if key:
+                by_name[str(key)] = r.get("sessionId")
+    talks: dict[str, set] = {sid: set() for sid in live}
+    now = time.time()
+    for s in sessions:
+        sid = s["sessionId"]
+        for ts, addr, name in _links_cache.get(sid, []):
+            try:
+                age = now - datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if age > TALK_WINDOW:
+                continue
+            m = SOCK_RE.search(addr or "")
+            peer = (by_pid.get(m.group(1)) if m else None) or by_name.get(addr) or by_name.get(name)
+            if peer in live and peer != sid:
+                talks[sid].add(peer)
+                talks[peer].add(sid)
+    for s in sessions:
+        s["talks"] = sorted(talks[s["sessionId"]])
+
+
+# ---------- журнал ----------
+
+def transcript_path(sid: str) -> str | None:
+    p = _path_cache.get(sid)
+    if p and os.path.exists(p):
+        return p
+    hits = glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl"))
+    if not hits:
+        return None
+    _path_cache[sid] = hits[0]
+    return hits[0]
+
+
+def tool_summary(name: str, inp: dict) -> str:
+    if not isinstance(inp, dict):
+        return name
+    for key in ("description", "command", "file_path", "pattern", "query",
+                "skill", "url", "prompt", "path"):
+        v = inp.get(key)
+        if isinstance(v, str) and v.strip():
+            return f"{name}: {v.strip().splitlines()[0][:200]}"
+    return name
+
+
+def clean_user_text(text: str) -> str:
+    m = CMD_NAME_RE.search(text)
+    text = TAG_RE.sub("", text)
+    text = CMD_NAME_RE.sub("", text).strip()
+    if not text and m:
+        return m.group(1).strip()
+    return text
+
+
+def read_feed(sid: str) -> list[dict]:
+    path = transcript_path(sid)
+    if not path:
+        return []
+    try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _feed_cache.get(sid)
+    if hit and hit[0] == key:
+        return hit[1]
+    with open(path, "rb") as f:
+        if st.st_size > TAIL_BYTES:
+            f.seek(st.st_size - TAIL_BYTES)
+            f.readline()  # обрезанная строка
+        data = f.read()
+    items: list[dict] = []
+    links: list[tuple] = []
+    for line in data.splitlines():
+        if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        role = d.get("type")
+        if role not in ("user", "assistant") or d.get("isSidechain"):
+            continue
+        ts = d.get("timestamp")
+        content = (d.get("message") or {}).get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        for b in content or []:              # сообщения между сессиями
+            if not isinstance(b, dict):
+                continue
+            if role == "user" and b.get("type") == "text":
+                for addr, name in PEER_IN_RE.findall(b.get("text") or ""):
+                    links.append((ts, addr, name))
+            elif role == "assistant" and b.get("type") == "tool_use" and b.get("name") == "SendMessage":
+                to = (b.get("input") or {}).get("to")
+                if isinstance(to, str):
+                    links.append((ts, to, to))
+        if d.get("isMeta"):
+            continue
+        for b in content or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text":
+                text = b.get("text") or ""
+                if role == "user":
+                    text = clean_user_text(text)
+                if text.strip():
+                    items.append({"role": role, "text": text.strip()[:4000], "ts": ts})
+            elif b.get("type") == "tool_use" and role == "assistant":
+                items.append({
+                    "role": "tool",
+                    "text": tool_summary(b.get("name") or "tool", b.get("input")),
+                    "ts": ts,
+                })
+    items = items[-120:]
+    _links_cache[sid] = links[-40:]
+    _feed_cache[sid] = (key, items)
+    return items
+
+
+# ---------- расход токенов ----------
+
+# Цены API, $ за млн токенов: (ввод, чтение кеша, вывод). Запись в кеш стоит
+# 1.25x ввода на 5 минут и 2x на час. Источник:
+# https://platform.claude.com/docs/en/about-claude/pricing (сверено 2026-12-28).
+PRICES = {
+    "claude-fable-5-2": (8, 0.20, 40), "claude-mythos-5-2": (8, 0.20, 40),
+    "claude-fable-5-1": (10, 0.25, 50), "claude-mythos-5-1": (10, 0.25, 50),
+    "claude-fable-5": (10, 1, 50), "claude-mythos-5": (10, 1, 50),
+    "claude-opus-5-6": (4, 0.20, 20), "claude-opus-5-5": (4, 0.20, 20),
+    "claude-opus-5": (5, 0.50, 25), "claude-opus-4-8": (5, 0.50, 25),
+    "claude-opus-4-7": (5, 0.50, 25), "claude-opus-4-6": (5, 0.50, 25),
+    "claude-opus-4-5": (5, 0.50, 25),
+    "claude-sonnet-5-6": (2, 0.10, 10), "claude-sonnet-5-5": (2, 0.10, 10),
+    "claude-sonnet-5": (2, 0.20, 10), "claude-sonnet-4-6": (3, 0.30, 15),
+    "claude-haiku-5-5": (0.10, 0.01, 0.50), "claude-haiku-4-5": (1, 0.10, 5),
+}
+HAIKU_55_LONG = (0.50, 0.05, 2.50)          # промпт длиннее 100 тыс. токенов
+FAST_MODELS = ("claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6",
+               "claude-opus-5-5", "claude-opus-5")
+_PRICE_KEYS = sorted(PRICES, key=len, reverse=True)
+_usage_files: dict[str, tuple[tuple, dict]] = {}
+_usage_cache: tuple[float, dict] = (0.0, {})
+_usage_lock = threading.Lock()
+
+
+def message_cost(model: str, u: dict) -> tuple[int, int, int, int, float, bool]:
+    """(ввод, вывод, запись кеша, чтение кеша, $, цена известна)."""
+    inp = u.get("input_tokens") or 0
+    out = u.get("output_tokens") or 0
+    cw = u.get("cache_creation_input_tokens") or 0
+    cr = u.get("cache_read_input_tokens") or 0
+    key = next((k for k in _PRICE_KEYS if model.startswith(k)), None)
+    if not key:
+        return inp, out, cw, cr, 0.0, False
+    p_in, p_cr, p_out = PRICES[key]
+    if key == "claude-haiku-5-5" and inp + cw + cr > 100_000:
+        p_in, p_cr, p_out = HAIKU_55_LONG
+    if u.get("speed") == "fast" and key in FAST_MODELS:
+        p_in, p_cr, p_out = p_in * 2, p_cr * 2, p_out * 2
+    split = u.get("cache_creation") or {}
+    cw_1h = split.get("ephemeral_1h_input_tokens")
+    cw_1h = cw if cw_1h is None and not split else (cw_1h or 0)
+    cw_5m = max(cw - cw_1h, 0)
+    usd = (inp * p_in + cw_5m * p_in * 1.25 + cw_1h * p_in * 2
+           + cr * p_cr + out * p_out) / 1e6
+    if u.get("inference_geo") == "us":
+        usd *= 1.1
+    return inp, out, cw, cr, usd, True
+
+
+def scan_usage_file(path: str) -> dict:
+    """id сообщения -> (время, ввод, вывод, запись кеша, чтение кеша, $, цена известна)."""
+    out: dict[str, tuple] = {}
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return out
+    with f:
+        for line in f:
+            if b'"usage"' not in line or b'"type":"assistant"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+                m = d.get("message") or {}
+                u = m.get("usage")
+                model = m.get("model") or ""
+                if not u or not m.get("id") or model.startswith("<"):
+                    continue
+                ts = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (ValueError, KeyError, AttributeError, TypeError):
+                continue
+            out[m["id"]] = (ts, *message_cost(model, u))   # последняя строка итоговая
+    return out
+
+
+def usage_summary() -> dict:
+    global _usage_cache
+    with _usage_lock:
+        ts, cached = _usage_cache
+        if cached and time.time() - ts < 60:
+            return cached
+        horizon = time.time() - 32 * 86400
+        seen: dict[str, tuple] = {}
+        alive = set()
+        for path in glob.iglob(os.path.join(PROJECTS, "**", "*.jsonl"), recursive=True):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if st.st_mtime < horizon:
+                continue
+            alive.add(path)
+            key = (st.st_mtime_ns, st.st_size)
+            hit = _usage_files.get(path)
+            if not hit or hit[0] != key:
+                hit = (key, scan_usage_file(path))
+                _usage_files[path] = hit
+            seen.update(hit[1])
+        for path in set(_usage_files) - alive:
+            del _usage_files[path]
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        starts = {"day": midnight.timestamp(),
+                  "week": (midnight - timedelta(days=6)).timestamp(),
+                  "month": (midnight - timedelta(days=29)).timestamp()}
+        res = {k: {"input": 0, "output": 0, "cacheWrite": 0, "cacheRead": 0,
+                   "usd": 0.0, "unpriced": 0} for k in starts}
+        for ts_m, inp, out, cw, cr, usd, priced in seen.values():
+            for k, start in starts.items():
+                if ts_m >= start:
+                    r = res[k]
+                    r["input"] += inp; r["output"] += out
+                    r["cacheWrite"] += cw; r["cacheRead"] += cr
+                    r["usd"] += usd
+                    if not priced:
+                        r["unpriced"] += inp + out + cw + cr
+        for r in res.values():
+            r["total"] = r["input"] + r["output"] + r["cacheWrite"] + r["cacheRead"]
+            r["usd"] = round(r["usd"], 2)
+        _usage_cache = (time.time(), res)
+        return res
+
+
+# ---------- подключение через iTerm2 ----------
+
+FOCUS_SCRIPT = '''
+on run argv
+  set targetTty to item 1 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if tty of s is targetTty then
+            select w
+            select t
+            select s
+            activate
+            return "ok"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "notfound"
+end run
+'''
+
+SEND_SCRIPT = '''
+on run argv
+  set targetTty to item 1 of argv
+  set msg to item 2 of argv
+  tell application "iTerm2"
+    repeat with w in windows
+      repeat with t in tabs of w
+        repeat with s in sessions of t
+          if tty of s is targetTty then
+            tell s to write text msg
+            return "ok"
+          end if
+        end repeat
+      end repeat
+    end repeat
+  end tell
+  return "notfound"
+end run
+'''
+
+ATTACH_SCRIPT = '''
+on run argv
+  tell application "iTerm2"
+    activate
+    create window with default profile command (item 1 of argv)
+  end tell
+  return "ok"
+end run
+'''
+
+
+NEW_TERM_SCRIPT = '''
+on run argv
+  tell application "iTerm2"
+    activate
+    set w to (create window with default profile)
+    tell current session of w to write text (item 1 of argv)
+  end tell
+  return "ok"
+end run
+'''
+
+INTERRUPT_SCRIPT = SEND_SCRIPT.replace(
+    "tell s to write text msg", "tell s to write text (ASCII character 27) newline NO")
+
+
+def osa(script: str, *args: str) -> str:
+    try:
+        r = subprocess.run(["osascript", "-e", script, *args],
+                           capture_output=True, text=True, timeout=15)
+    except (subprocess.SubprocessError, OSError) as e:
+        return f"error: {e}"
+    return r.stdout.strip() if r.returncode == 0 else f"error: {r.stderr.strip()}"
+
+
+def session_tty(raw: dict) -> str | None:
+    pid = str(raw.get("pid") or "")
+    if not pid.isdigit():
+        return None
+    out = run(["ps", "-o", "tty=,comm=", "-p", pid]).strip()
+    if not out or "claude" not in out:
+        return None
+    tty = out.split()[0]
+    return "/dev/" + tty if tty.startswith("ttys") else None
+
+
+def explain(result: str) -> tuple[int, dict]:
+    if result == "ok":
+        return 200, {"ok": True}
+    if result == "notfound":
+        return 409, {"error": "Вкладка этой сессии не найдена в iTerm2."}
+    return 500, {"error": "iTerm2 не ответил. Возможно, нужно разрешить управление "
+                          "iTerm2 в Настройки → Конфиденциальность → Автоматизация. "
+                          + result}
+
+
+def focus(sid: str) -> tuple[int, dict]:
+    raw = raw_session(sid)
+    if not raw:
+        return 404, {"error": "Сессия уже завершилась."}
+    if raw.get("kind") == "background":
+        bg = str(raw.get("id") or "")
+        if not BG_ID_RE.match(bg):
+            return 409, {"error": "У фоновой сессии нет короткого id."}
+        return explain(osa(ATTACH_SCRIPT, f"{CLAUDE} attach {bg}"))
+    tty = session_tty(raw)
+    if not tty:
+        return 409, {"error": "Не удалось определить терминал сессии."}
+    return explain(osa(FOCUS_SCRIPT, tty))
+
+
+def send(sid: str, text: str) -> tuple[int, dict]:
+    text = "".join(ch for ch in text if ch.isprintable() or ch.isspace())
+    text = " ".join(text.split())
+    if text.startswith("!"):
+        return 400, {"error": "Сообщения с «!» в начале со страницы не отправляются: "
+                              "это запуск команды в оболочке."}
+    if not text:
+        return 400, {"error": "Пустое сообщение."}
+    if len(text) > 4000:
+        return 400, {"error": "Слишком длинное сообщение."}
+    raw = raw_session(sid)
+    if not raw:
+        return 404, {"error": "Сессия уже завершилась."}
+    state = raw.get("state") or raw.get("status")
+    if raw.get("kind") == "background" or state not in ("idle", "busy", "working"):
+        return 409, {"error": "Сюда нельзя писать со страницы: откройте сессию в терминале."}
+    tty = session_tty(raw)
+    if not tty:
+        return 409, {"error": "Не удалось определить терминал сессии."}
+    return explain(osa(SEND_SCRIPT, tty, text))
+
+
+def interrupt(sid: str) -> tuple[int, dict]:
+    """Esc в терминал сессии: прервать текущий ход."""
+    raw = raw_session(sid)
+    if not raw:
+        return 404, {"error": "Сессия уже завершилась."}
+    if raw.get("kind") == "background":
+        return 409, {"error": "Фоновую сессию со страницы не прервать: откройте ее в терминале."}
+    tty = session_tty(raw)
+    if not tty:
+        return 409, {"error": "Не удалось определить терминал сессии."}
+    return explain(osa(INTERRUPT_SCRIPT, tty, ""))
+
+
+def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]:
+    """Новая сессия: в фоне (claude --bg) или в новом окне iTerm2."""
+    global _sessions_cache
+    clean = lambda t, n: " ".join("".join(ch for ch in t if ch.isprintable() or ch.isspace()).split())[:n]
+    name, prompt = clean(name, 80), clean(prompt, 4000)
+    cwd = os.path.expanduser(cwd.strip())
+    if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        return 400, {"error": "Такой папки нет. Нужен полный путь к существующей папке."}
+    if name.startswith("-") or prompt.startswith("-"):
+        return 400, {"error": "Название и задача не могут начинаться с дефиса."}
+    if mode == "bg":
+        if not prompt:
+            return 400, {"error": "Фоновой сессии нужна задача."}
+        cmd = [CLAUDE, "--bg"] + (["-n", name] if name else []) + [prompt]
+        try:
+            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60,
+                               stdin=subprocess.DEVNULL)
+        except (subprocess.SubprocessError, OSError) as e:
+            return 500, {"error": f"Не удалось запустить: {e}"}
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            return 500, {"error": out[-400:] or "claude --bg завершился с ошибкой."}
+        result = (200, {"ok": True, "note": out[-200:]})
+    elif mode == "term":
+        parts = [shlex.quote(CLAUDE)] + (["-n", shlex.quote(name)] if name else [])
+        if prompt:
+            parts.append(shlex.quote(prompt))
+        # строка набирается в оболочке нового окна, поэтому экранируем только для оболочки
+        result = explain(osa(NEW_TERM_SCRIPT, f"cd {shlex.quote(cwd)} && {' '.join(parts)}"))
+    else:
+        return 400, {"error": "Неизвестный способ запуска."}
+    with _lock:
+        _sessions_cache = (0.0, [])
+    return result
+
+
+# ---------- HTTP ----------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AgentOffice"
+
+    def log_message(self, *a):  # тихо
+        pass
+
+    def reply(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, code: int, obj):
+        self.reply(code, json.dumps(obj, ensure_ascii=False).encode(),
+                   "application/json; charset=utf-8")
+
+    def host_ok(self) -> bool:
+        port = self.server.server_address[1]
+        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def api_ok(self) -> bool:
+        return secrets.compare_digest(self.headers.get("X-Office-Token", ""), TOKEN)
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.json(403, {"error": "bad host"})
+        path = self.path.split("?")[0]
+        if path == "/":
+            with open(os.path.join(HERE, "index.html"), encoding="utf-8") as f:
+                html = f.read()
+            return self.reply(200, html.encode(), "text/html; charset=utf-8")
+        if not path.startswith("/api/"):
+            return self.json(404, {"error": "not found"})
+        if not self.api_ok():
+            return self.json(403, {"error": "bad token"})
+        if path == "/api/sessions":
+            return self.json(200, list_sessions())
+        if path == "/api/usage":
+            return self.json(200, usage_summary())
+        m = re.match(r"^/api/sessions/([0-9a-f-]{36})/feed$", path)
+        if m and SID_RE.match(m.group(1)):
+            return self.json(200, read_feed(m.group(1))[-60:])
+        self.json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.host_ok() or not self.api_ok():
+            return self.json(403, {"error": "forbidden"})
+        if self.path == "/api/names":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
+                return self.json(*set_name(str(body.get("type")), str(body.get("key") or ""),
+                                           str(body.get("name") or "")))
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                return self.json(400, {"error": "bad json"})
+        if self.path == "/api/sessions/new":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
+                return self.json(*new_session(str(body.get("cwd") or ""), str(body.get("mode") or ""),
+                                              str(body.get("name") or ""), str(body.get("prompt") or "")))
+            except (ValueError, json.JSONDecodeError, AttributeError):
+                return self.json(400, {"error": "bad json"})
+        m = re.match(r"^/api/sessions/([0-9a-f-]{36})/(focus|send|interrupt)$", self.path)
+        if not m or not SID_RE.match(m.group(1)):
+            return self.json(404, {"error": "not found"})
+        sid, action = m.groups()
+        if action == "focus":
+            return self.json(*focus(sid))
+        if action == "interrupt":
+            return self.json(*interrupt(sid))
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
+            text = str(body.get("text") or "")
+        except (ValueError, json.JSONDecodeError):
+            return self.json(400, {"error": "bad json"})
+        self.json(*send(sid, text))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Офис агентов Claude Code")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("AGENT_OFFICE_PORT", 7717)))
+    ap.add_argument("--open", action="store_true", help="открыть страницу в браузере")
+    ap.add_argument("--exit-with-parent", action="store_true",
+                    help="завершиться, когда исчезнет запустивший процесс (для приложения)")
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    # Токен уходит только тому, кто запустил сервер: во фрагменте ссылки,
+    # который браузер на сервер не отправляет.
+    url = f"http://127.0.0.1:{srv.server_address[1]}/#{TOKEN}"
+    print(f"Офис агентов: {url}", flush=True)
+    if args.open:
+        webbrowser.open(url)
+    if args.exit_with_parent:
+        parent = os.getppid()
+
+        def watch():
+            while os.getppid() == parent:
+                time.sleep(2)
+            os._exit(0)
+
+        threading.Thread(target=watch, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
