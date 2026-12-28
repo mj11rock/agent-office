@@ -2,6 +2,8 @@
 """Офис агентов: локальная страница со всеми запущенными сессиями Claude Code.
 
 Только стандартная библиотека. Слушает 127.0.0.1, наружу не публикуется.
+Работает на macOS, Linux и Windows; что умеет терминальная часть на каждой
+системе, описано в разделе «подключение к терминалу» ниже.
 Запуск: python3 server.py [--port 7717] [--open]
 """
 from __future__ import annotations
@@ -15,6 +17,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -23,7 +26,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECTS = os.path.expanduser("~/.claude/projects")
-CLAUDE = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+IS_MAC = sys.platform == "darwin"
+IS_WIN = os.name == "nt"
+CLAUDE = shutil.which("claude") or os.path.expanduser(
+    "~/.local/bin/claude.exe" if IS_WIN else "~/.local/bin/claude")
 TOKEN = secrets.token_urlsafe(24)
 TAIL_BYTES = 1_500_000
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -135,6 +141,7 @@ def list_sessions() -> list[dict]:
         raw = []
     out = []
     names = load_names()
+    ttys = process_ttys([str(s.get("pid") or "") for s in raw])
     for s in raw:
         sid = s.get("sessionId") or ""
         if not SID_RE.match(sid):
@@ -147,7 +154,8 @@ def list_sessions() -> list[dict]:
         cwd = s.get("cwd") or ""
         key = session_key(s)
         orig = s.get("name") or sid[:8]
-        folder = os.path.basename(cwd.rstrip("/")) or cwd
+        folder = os.path.basename(cwd.rstrip("/\\")) or cwd
+        reachable = terminal_for(ttys.get(str(s.get("pid") or ""))) is not None
         alias = (names["sessions"].get(key) or {}).get("name")
         out.append({
             "sessionId": sid,
@@ -163,7 +171,9 @@ def list_sessions() -> list[dict]:
             "lastAt": feed[-1]["ts"] if feed else None,
             "now": feed[-1]["text"][:160] if feed else "",
             "nowRole": feed[-1]["role"] if feed else "",
-            "canSend": kind == "interactive" and state in ("idle", "working"),
+            "canFocus": kind == "background" or reachable,
+            "canSend": kind == "interactive" and reachable and state in ("idle", "working"),
+            "hint": NO_TERMINAL_HINT if kind == "interactive" and not reachable else None,
             "subagents": subagents(sid),
         })
     touch_names({s["key"] for s in out})
@@ -545,7 +555,13 @@ def usage_summary() -> dict:
         return res
 
 
-# ---------- подключение через iTerm2 ----------
+# ---------- подключение к терминалу ----------
+#
+# macOS:   iTerm2 через AppleScript (или tmux, если сессия запущена в нем).
+# Linux:   tmux: переход к панели, ввод текста, Esc. Новые окна открываются в
+#          найденном эмуляторе терминала или новым окном tmux.
+# Windows: ввести текст в чужую консоль нельзя, поэтому сессии только читаются;
+#          новые сессии открываются в новом окне консоли.
 
 FOCUS_SCRIPT = '''
 on run argv
@@ -589,17 +605,6 @@ on run argv
 end run
 '''
 
-ATTACH_SCRIPT = '''
-on run argv
-  tell application "iTerm2"
-    activate
-    create window with default profile command (item 1 of argv)
-  end tell
-  return "ok"
-end run
-'''
-
-
 NEW_TERM_SCRIPT = '''
 on run argv
   tell application "iTerm2"
@@ -624,15 +629,94 @@ def osa(script: str, *args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else f"error: {r.stderr.strip()}"
 
 
-def session_tty(raw: dict) -> str | None:
+def call(cmd: list[str]) -> str:
+    """Запускает команду, возвращает "ok" или "error: ..."."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (subprocess.SubprocessError, OSError) as e:
+        return f"error: {e}"
+    return "ok" if r.returncode == 0 else f"error: {(r.stderr or r.stdout).strip()[:300]}"
+
+
+NO_TERMINAL_HINT = (
+    "На Windows офис не может вводить текст в окно чужой консоли, поэтому сессию можно "
+    "только читать. Чтобы писать агентам, запускайте Claude Code в WSL внутри tmux."
+    if IS_WIN else
+    "Офис не нашел терминал этой сессии. Чтобы писать агенту и переходить к нему, "
+    "запускайте сессию внутри tmux.")
+_tmux_cache: tuple[float, dict] = (0.0, {})
+
+
+def process_ttys(pids: list[str]) -> dict[str, str]:
+    """pid -> устройство терминала (/dev/ttys009, /dev/pts/3). На Windows пусто."""
+    pids = [p for p in pids if p.isdigit()]
+    if IS_WIN or not pids:
+        return {}
+    out = {}
+    for line in run(["ps", "-o", "pid=,tty=", "-p", ",".join(pids)]).splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] not in ("?", "??", "-"):
+            out[parts[0]] = "/dev/" + parts[1]
+    return out
+
+
+def tmux_panes() -> dict[str, str]:
+    """Устройство терминала -> id панели tmux."""
+    global _tmux_cache
+    ts, cached = _tmux_cache
+    if time.time() - ts < 3:
+        return cached
+    out = {}
+    if shutil.which("tmux"):
+        for line in run(["tmux", "list-panes", "-a", "-F", "#{pane_tty}\t#{pane_id}"]).splitlines():
+            tty, _, pane = line.partition("\t")
+            if tty and pane:
+                out[tty] = pane
+    _tmux_cache = (time.time(), out)
+    return out
+
+
+def terminal_for(tty: str | None) -> tuple[str, str] | None:
+    """Как добраться до терминала сессии: ("tmux", панель) или ("iterm", tty)."""
+    if not tty:
+        return None
+    pane = tmux_panes().get(tty)
+    if pane:
+        return "tmux", pane
+    return ("iterm", tty) if IS_MAC else None
+
+
+def session_terminal(raw: dict) -> tuple[str, str] | None:
     pid = str(raw.get("pid") or "")
-    if not pid.isdigit():
-        return None
-    out = run(["ps", "-o", "tty=,comm=", "-p", pid]).strip()
-    if not out or "claude" not in out:
-        return None
-    tty = out.split()[0]
-    return "/dev/" + tty if tty.startswith("ttys") else None
+    return terminal_for(process_ttys([pid]).get(pid))
+
+
+LINUX_TERMINALS = [("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("konsole", ["-e"]),
+                   ("xfce4-terminal", ["-x"]), ("kitty", []), ("alacritty", ["-e"]),
+                   ("wezterm", ["start", "--"]), ("foot", []), ("xterm", ["-e"])]
+
+
+def open_terminal(cwd: str, argv: list[str]) -> str:
+    """Запускает команду в новом окне терминала."""
+    try:
+        if IS_MAC:
+            return osa(NEW_TERM_SCRIPT, f"cd {shlex.quote(cwd)} && {shlex.join(argv)}")
+        if IS_WIN:
+            subprocess.Popen(argv, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+            return "ok"
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            for name, flag in LINUX_TERMINALS:
+                exe = shutil.which(name)
+                if exe:
+                    subprocess.Popen([exe, *flag, *argv], cwd=cwd, start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                    return "ok"
+        if tmux_panes():                         # без графики: новое окно в работающем tmux
+            return call(["tmux", "new-window", "-c", cwd, shlex.join(argv)])
+    except OSError as e:
+        return f"error: {e}"
+    return "noterm"
 
 
 def explain(result: str) -> tuple[int, dict]:
@@ -640,9 +724,12 @@ def explain(result: str) -> tuple[int, dict]:
         return 200, {"ok": True}
     if result == "notfound":
         return 409, {"error": "Вкладка этой сессии не найдена в iTerm2."}
-    return 500, {"error": "iTerm2 не ответил. Возможно, нужно разрешить управление "
-                          "iTerm2 в Настройки → Конфиденциальность → Автоматизация. "
-                          + result}
+    if result == "noterm":
+        return 409, {"error": "Не нашел, где открыть окно терминала: нет ни графического "
+                              "терминала, ни работающего tmux."}
+    hint = ("iTerm2 не ответил. Возможно, нужно разрешить управление iTerm2 в Настройки → "
+            "Конфиденциальность → Автоматизация. " if IS_MAC else "Терминал не ответил. ")
+    return 500, {"error": hint + result}
 
 
 def focus(sid: str) -> tuple[int, dict]:
@@ -653,11 +740,16 @@ def focus(sid: str) -> tuple[int, dict]:
         bg = str(raw.get("id") or "")
         if not BG_ID_RE.match(bg):
             return 409, {"error": "У фоновой сессии нет короткого id."}
-        return explain(osa(ATTACH_SCRIPT, f"{CLAUDE} attach {bg}"))
-    tty = session_tty(raw)
-    if not tty:
-        return 409, {"error": "Не удалось определить терминал сессии."}
-    return explain(osa(FOCUS_SCRIPT, tty))
+        cwd = raw.get("cwd") if os.path.isdir(str(raw.get("cwd"))) else os.path.expanduser("~")
+        return explain(open_terminal(cwd, [CLAUDE, "attach", bg]))
+    term = session_terminal(raw)
+    if not term:
+        return 409, {"error": NO_TERMINAL_HINT}
+    if term[0] == "tmux":
+        call(["tmux", "switch-client", "-t", term[1]])   # не сработает без подключенного клиента
+        call(["tmux", "select-window", "-t", term[1]])
+        return explain(call(["tmux", "select-pane", "-t", term[1]]))
+    return explain(osa(FOCUS_SCRIPT, term[1]))
 
 
 def send(sid: str, text: str) -> tuple[int, dict]:
@@ -676,10 +768,15 @@ def send(sid: str, text: str) -> tuple[int, dict]:
     state = raw.get("state") or raw.get("status")
     if raw.get("kind") == "background" or state not in ("idle", "busy", "working"):
         return 409, {"error": "Сюда нельзя писать со страницы: откройте сессию в терминале."}
-    tty = session_tty(raw)
-    if not tty:
-        return 409, {"error": "Не удалось определить терминал сессии."}
-    return explain(osa(SEND_SCRIPT, tty, text))
+    term = session_terminal(raw)
+    if not term:
+        return 409, {"error": NO_TERMINAL_HINT}
+    if term[0] == "tmux":
+        result = call(["tmux", "send-keys", "-t", term[1], "-l", "--", text])
+        if result == "ok":
+            result = call(["tmux", "send-keys", "-t", term[1], "Enter"])
+        return explain(result)
+    return explain(osa(SEND_SCRIPT, term[1], text))
 
 
 def interrupt(sid: str) -> tuple[int, dict]:
@@ -689,14 +786,16 @@ def interrupt(sid: str) -> tuple[int, dict]:
         return 404, {"error": "Сессия уже завершилась."}
     if raw.get("kind") == "background":
         return 409, {"error": "Фоновую сессию со страницы не прервать: откройте ее в терминале."}
-    tty = session_tty(raw)
-    if not tty:
-        return 409, {"error": "Не удалось определить терминал сессии."}
-    return explain(osa(INTERRUPT_SCRIPT, tty, ""))
+    term = session_terminal(raw)
+    if not term:
+        return 409, {"error": NO_TERMINAL_HINT}
+    if term[0] == "tmux":
+        return explain(call(["tmux", "send-keys", "-t", term[1], "Escape"]))
+    return explain(osa(INTERRUPT_SCRIPT, term[1], ""))
 
 
 def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]:
-    """Новая сессия: в фоне (claude --bg) или в новом окне iTerm2."""
+    """Новая сессия: в фоне (claude --bg) или в новом окне терминала."""
     global _sessions_cache
     clean = lambda t, n: " ".join("".join(ch for ch in t if ch.isprintable() or ch.isspace()).split())[:n]
     name, prompt = clean(name, 80), clean(prompt, 4000)
@@ -705,13 +804,17 @@ def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]
         return 400, {"error": "Такой папки нет. Нужен полный путь к существующей папке."}
     if name.startswith("-") or prompt.startswith("-"):
         return 400, {"error": "Название и задача не могут начинаться с дефиса."}
+    if IS_WIN and CLAUDE.lower().endswith((".cmd", ".bat")) and re.search(r'["%&|<>^!]', name + prompt):
+        # аргументы .cmd-файла разбирает cmd.exe, эти знаки в них небезопасны
+        return 400, {"error": "claude установлен как .cmd, поэтому в названии и задаче нельзя "
+                              "использовать знаки \" % & | < > ^ !"}
+    args = (["-n", name] if name else []) + ([prompt] if prompt else [])
     if mode == "bg":
         if not prompt:
             return 400, {"error": "Фоновой сессии нужна задача."}
-        cmd = [CLAUDE, "--bg"] + (["-n", name] if name else []) + [prompt]
         try:
-            r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60,
-                               stdin=subprocess.DEVNULL)
+            r = subprocess.run([CLAUDE, "--bg", *args], cwd=cwd, capture_output=True, text=True,
+                               timeout=60, stdin=subprocess.DEVNULL)
         except (subprocess.SubprocessError, OSError) as e:
             return 500, {"error": f"Не удалось запустить: {e}"}
         out = (r.stdout + r.stderr).strip()
@@ -719,11 +822,7 @@ def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]
             return 500, {"error": out[-400:] or "claude --bg завершился с ошибкой."}
         result = (200, {"ok": True, "note": out[-200:]})
     elif mode == "term":
-        parts = [shlex.quote(CLAUDE)] + (["-n", shlex.quote(name)] if name else [])
-        if prompt:
-            parts.append(shlex.quote(prompt))
-        # строка набирается в оболочке нового окна, поэтому экранируем только для оболочки
-        result = explain(osa(NEW_TERM_SCRIPT, f"cd {shlex.quote(cwd)} && {' '.join(parts)}"))
+        result = explain(open_terminal(cwd, [CLAUDE, *args]))
     else:
         return 400, {"error": "Неизвестный способ запуска."}
     with _lock:
@@ -816,10 +915,34 @@ class Handler(BaseHTTPRequestHandler):
         self.json(*send(sid, text))
 
 
+def find_app_browser() -> str | None:
+    """Браузер на движке Chromium, который умеет открывать страницу отдельным окном (--app)."""
+    if IS_MAC:
+        paths = [f"/Applications/{n}.app/Contents/MacOS/{n}" for n in
+                 ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium")]
+    elif IS_WIN:
+        roots = [os.environ.get(v) for v in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData")]
+        paths = [os.path.join(r, sub) for r in roots if r for sub in
+                 (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe")]
+    else:
+        paths = []
+    for p in paths:
+        if os.path.isfile(p):
+            return p
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+                 "microsoft-edge", "brave-browser", "msedge", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Офис агентов Claude Code")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AGENT_OFFICE_PORT", 7717)))
     ap.add_argument("--open", action="store_true", help="открыть страницу в браузере")
+    ap.add_argument("--window", action="store_true",
+                    help="открыть офис отдельным окном (Chrome, Edge или Chromium в режиме приложения)")
     ap.add_argument("--exit-with-parent", action="store_true",
                     help="завершиться, когда исчезнет запустивший процесс (для приложения)")
     args = ap.parse_args()
@@ -828,7 +951,15 @@ def main():
     # который браузер на сервер не отправляет.
     url = f"http://127.0.0.1:{srv.server_address[1]}/#{TOKEN}"
     print(f"Офис агентов: {url}", flush=True)
-    if args.open:
+    if args.window:
+        browser = find_app_browser()
+        if browser:
+            subprocess.Popen([browser, f"--app={url}", "--window-size=1320,860"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            print("Не нашел Chrome, Edge или Chromium: открываю в обычном браузере.", flush=True)
+            webbrowser.open(url)
+    elif args.open:
         webbrowser.open(url)
     if args.exit_with_parent:
         parent = os.getppid()

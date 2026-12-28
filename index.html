@@ -166,7 +166,7 @@
     </label>
     <div class="modes">
       <label><input type="radio" name="n-mode" value="bg" checked> В фоне</label>
-      <label><input type="radio" name="n-mode" value="term"> В новом окне iTerm2</label>
+      <label><input type="radio" name="n-mode" value="term"> В новом окне терминала</label>
     </div>
     <div class="note err" id="n-err"></div>
     <div class="actions">
@@ -734,13 +734,14 @@ function renderPanelHead() {
   $("p-kind").textContent = (s.kind === "background" ? "фоновая" : "в терминале") +
     (s.lastAt ? " · активность " + ago(s.lastAt) : "");
   $("p-cwd").textContent = (s.folder ? "группа «" + s.project + "» · " : "") + s.cwd;
-  $("p-focus").disabled = false;
+  $("p-focus").disabled = !s.canFocus;
+  $("p-focus").title = s.canFocus ? "" : s.hint || "";
   $("p-focus").textContent = s.kind === "background" ? "Подключиться в новом окне" : "Перейти к вкладке терминала";
   $("form").hidden = !s.canSend;
   $("cant").hidden = s.canSend;
   $("cant").textContent = s.kind === "background"
     ? "Фоновой сессии со страницы писать нельзя. Кнопка выше откроет ее в окне терминала."
-    : "Агент ждет вашего решения в терминале. Перейдите к вкладке, чтобы ответить.";
+    : s.hint || "Агент ждет вашего решения в терминале. Перейдите к вкладке, чтобы ответить.";
 }
 
 const short = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
@@ -868,7 +869,7 @@ $("newform").onsubmit = async e => {
   try {
     await startSession($("n-cwd").value || $("n-path").value, mode, $("n-name").value, $("n-prompt").value);
     $("newdlg").close();
-    $("status").textContent = mode === "bg" ? "Фоновая сессия запущена, агент появится в офисе через несколько секунд." : "Открыл новое окно iTerm2 с сессией.";
+    $("status").textContent = mode === "bg" ? "Фоновая сессия запущена, агент появится в офисе через несколько секунд." : "Открыл новое окно терминала с сессией.";
   } catch (err) { $("n-err").textContent = err.message; }
   $("n-go").disabled = false;
 };

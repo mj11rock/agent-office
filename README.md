@@ -3,7 +3,8 @@
 A pixel-art office for your local Claude Code sessions. Every running session
 is an agent at a desk: you see who is working, who is idle and who is waiting
 for you, click an agent to read what it is doing, and jump into its terminal
-or message it from the page. macOS only, no dependencies beyond Python 3. The
+or message it from the page. Runs on macOS, Linux and Windows with nothing but
+Python 3 (terminal integration differs per platform, see the table below). The
 interface is in Russian.
 
 Ниже все по-русски.
@@ -30,24 +31,47 @@ interface is in Russian.
 
 ## Что нужно
 
-- macOS
 - Python 3.9 или новее (только стандартная библиотека)
 - [Claude Code](https://code.claude.com) с командой `claude` в `PATH`
-- iTerm2 для перехода в терминал сессии и отправки сообщений
-- Xcode Command Line Tools, если хотите собрать приложение
+- для отдельного окна: Chrome, Edge или Chromium (на macOS можно собрать
+  нативное приложение, для него нужны Xcode Command Line Tools)
 
-## Запуск в браузере
+## Что работает на какой системе
 
-```
-python3 server.py --open
-```
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Офис, лента, иерархия, токены, названия | да | да | да |
+| Новая фоновая сессия | да | да | да |
+| Новая сессия в окне терминала | iTerm2 | эмулятор терминала или tmux | новое окно консоли |
+| Перейти к терминалу сессии | iTerm2 или tmux | tmux | нет |
+| Написать агенту, `/stop` | iTerm2 или tmux | tmux | нет |
+
+На Linux офис управляет сессиями через tmux: запускайте `claude` внутри tmux,
+тогда к агенту можно перейти и написать ему. Сессии вне tmux только читаются.
+На Windows ввести текст в чужую консоль нельзя, поэтому сессии только
+читаются; чтобы писать агентам, запускайте Claude Code в WSL внутри tmux и
+офис там же.
+
+Проверено вживую только на macOS с iTerm2. Ветки tmux, Linux и Windows
+проверены на заглушках, на настоящих системах их еще никто не запускал.
+
+## Запуск
+
+| Система | Отдельным окном | В браузере |
+|---|---|---|
+| macOS | `./agent-office.sh` | `python3 server.py --open` |
+| Linux | `./agent-office.sh` | `python3 server.py --open` |
+| Windows | `agent-office.cmd` | `py -3 server.py --open` |
+
+Отдельное окно открывается через Chrome, Edge или Chromium в режиме
+приложения (`--window`); если их нет, страница откроется в обычном браузере.
 
 Сервер печатает ссылку с одноразовым токеном и открывает ее. Заходить нужно
 именно по ней: простой адрес `http://127.0.0.1:7717/` покажет «Нет доступа».
 После перезапуска сервера ссылка новая. Порт меняется через `--port` или
 переменную `AGENT_OFFICE_PORT`.
 
-## Отдельное окно
+## Нативное приложение для macOS
 
 ```
 ./build-app.sh          # соберет ~/Applications/Agent Office.app
@@ -65,11 +89,12 @@ python3 server.py --open
 
 ## Как пользоваться
 
-- **Подключиться к сессии.** Кнопка в панели переводит на вкладку iTerm2 этой
-  сессии. Фоновая сессия открывается в новом окне через `claude attach`. При
-  первом переходе macOS спросит разрешение на управление iTerm2.
-- **Написать агенту.** Текст вводится во вкладку iTerm2 сессии, как если бы
-  его набрали руками. Для фоновых сессий и для агентов в статусе «ждет вас»
+- **Подключиться к сессии.** Кнопка в панели переводит на вкладку iTerm2 или
+  панель tmux этой сессии. Фоновая сессия открывается в новом окне через
+  `claude attach`. При первом переходе macOS спросит разрешение на управление
+  iTerm2.
+- **Написать агенту.** Текст вводится в терминал сессии (iTerm2 или tmux), как
+  если бы его набрали руками. Для фоновых сессий и для агентов в статусе «ждет вас»
   поле скрыто.
 - **Команды.** `/` в поле сообщения показывает список. Команды офиса:
   `/new <задача>` (фоновая сессия в той же папке), `/term` (перейти в
@@ -91,9 +116,10 @@ python3 server.py --open
   `claude agents --json`, ленту и расход токенов из журналов
   `~/.claude/projects/*/<sessionId>.jsonl`, родителей из записей
   `derived-from`, субагентов из папки `subagents` рядом с журналом. С iTerm2
-  общается через `osascript`.
+  общается через `osascript`, с tmux через его команды.
 - `index.html`: вся страница, офис рисуется на canvas без библиотек.
-- `app/`: окно-обертка на Swift (WKWebView) и генератор иконки.
+- `app/`: окно-обертка для macOS на Swift (WKWebView) и генератор иконки.
+- `agent-office.sh`, `agent-office.cmd`: запуск отдельным окном.
 
 Формат журналов и реестра сессий в Claude Code не документирован, поэтому
 после его обновлений что-то может перестать работать.
