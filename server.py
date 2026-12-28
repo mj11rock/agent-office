@@ -18,8 +18,11 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import webbrowser
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,7 +51,34 @@ def redeem_boot_code(code: str) -> bool:
     """Код действует один раз и не дольше минуты."""
     with _boot_lock:
         expires = _boot_codes.pop(code, 0)
+    drop_launch_files()
     return time.time() < expires
+
+
+_launch_dirs: list[str] = []
+
+
+def launch_page(base: str) -> str:
+    """Адрес для браузера, в котором нет секретов.
+
+    Код запуска лежит в файле, доступном только владельцу, а браузеру в аргументы
+    уходит лишь путь к этому файлу. Файл удаляется после входа или через минуту.
+    """
+    folder = tempfile.mkdtemp(prefix="agent-office-")          # права 0700
+    path = os.path.join(folder, "open.html")
+    target = json.dumps(f"{base}#boot={new_boot_code()}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"<!DOCTYPE html><meta charset=utf-8><title>Офис агентов</title>"
+                f"<script>location.replace({target})</script>")
+    _launch_dirs.append(folder)
+    threading.Timer(60, drop_launch_files).start()
+    return "file://" + urllib.request.pathname2url(path) if IS_WIN else "file://" + urllib.parse.quote(path)
+
+
+def drop_launch_files() -> None:
+    while _launch_dirs:
+        shutil.rmtree(_launch_dirs.pop(), ignore_errors=True)
 TAIL_BYTES = 1_500_000
 SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 BG_ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -194,6 +224,7 @@ def list_sessions() -> list[dict]:
             "hint": NO_TERMINAL_HINT if kind == "interactive" and not reachable else None,
             "subagents": subagents(sid),
         })
+    out.extend(codex_sessions(names))
     touch_names({s["key"] for s in out})
     resolve_parents(out)
     resolve_talks(out, raw)
@@ -211,6 +242,141 @@ def raw_session(sid: str) -> dict | None:
     list_sessions()
     with _lock:
         return _raw_by_sid.get(sid)
+
+
+# ---------- сессии Codex (только просмотр) ----------
+#
+# У Codex нет списка запущенных сессий, поэтому «в офисе» считаются те, чей журнал
+# менялся за последние CODEX_HOURS часов. Перейти к такой сессии или написать ей
+# из офиса нельзя, расход токенов Codex в счетчик не входит.
+
+CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+CODEX_HOURS = float(os.environ.get("AGENT_OFFICE_CODEX_HOURS") or 2)
+CODEX_HINT = "Это сессия Codex: офис ее только показывает, перейти к ней или написать ей отсюда нельзя."
+_codex_cache: dict[str, tuple[tuple, dict]] = {}
+_codex_paths: dict[str, str] = {}
+_codex_titles: tuple[float, dict] = (0.0, {})
+
+
+def codex_titles() -> dict[str, str]:
+    global _codex_titles
+    path = os.path.join(CODEX_HOME, "session_index.jsonl")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if mtime != _codex_titles[0]:
+        out = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                        out[str(d.get("id"))] = str(d.get("thread_name") or "")
+                    except json.JSONDecodeError:
+                        pass
+        except OSError:
+            pass
+        _codex_titles = (mtime, out)
+    return _codex_titles[1]
+
+
+def codex_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    return "\n".join(str(b.get("text") or "") for b in content or [] if isinstance(b, dict)).strip()
+
+
+def parse_codex(path: str) -> dict | None:
+    try:
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+        hit = _codex_cache.get(path)
+        if hit and hit[0] == key:
+            return hit[1]
+        with open(path, "rb") as f:
+            meta = (json.loads(f.readline()).get("payload") or {})
+            if st.st_size > TAIL_BYTES:
+                f.seek(st.st_size - TAIL_BYTES)
+                f.readline()
+            data = f.read()
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return None
+    sid = str(meta.get("id") or meta.get("session_id") or "")
+    if not SID_RE.match(sid):
+        return None
+    cwd, last_task, items = str(meta.get("cwd") or ""), "", []
+    for line in data.splitlines():
+        if len(line) > 300_000 or not (b"response_item" in line or b"task_" in line or b"turn_context" in line):
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind, p, ts = d.get("type"), d.get("payload") or {}, d.get("timestamp")
+        if not isinstance(p, dict):
+            continue
+        if kind == "turn_context" and p.get("cwd"):
+            cwd = str(p["cwd"])
+        elif kind == "event_msg" and p.get("type") in ("task_started", "task_complete"):
+            last_task = p["type"]
+        elif kind == "response_item":
+            t = p.get("type")
+            if t == "message" and p.get("role") in ("user", "assistant"):
+                text = codex_text(p.get("content"))
+                if text and not (p["role"] == "user" and text.lstrip().startswith("<")):
+                    items.append({"role": p["role"], "text": text[:4000], "ts": ts})
+            elif t in ("function_call", "custom_tool_call"):
+                arg = str(p.get("arguments") or p.get("input") or "").strip()
+                first = arg.splitlines()[0][:200] if arg else ""
+                items.append({"role": "tool", "text": f"{p.get('name') or 'tool'}: {first}" if first else str(p.get("name")), "ts": ts})
+    out = {"id": sid, "cwd": cwd, "started": meta.get("timestamp"), "mtime": st.st_mtime,
+           "running": last_task == "task_started", "items": items[-120:]}
+    _codex_cache[path] = (key, out)
+    return out
+
+
+def codex_sessions(names: dict) -> list[dict]:
+    out, now = [], time.time()
+    titles = codex_titles()
+    alive = set()
+    for path in glob.iglob(os.path.join(CODEX_HOME, "sessions", "**", "rollout-*.jsonl"), recursive=True):
+        try:
+            if now - os.path.getmtime(path) > CODEX_HOURS * 3600:
+                continue
+        except OSError:
+            continue
+        c = parse_codex(path)
+        if not c:
+            continue
+        alive.add(path)
+        sid, cwd, feed = c["id"], c["cwd"], c["items"]
+        _codex_paths[sid] = path
+        key = "codex:" + sid
+        orig = titles.get(sid) or "Codex " + sid[:8]
+        folder = os.path.basename(cwd.rstrip("/\\")) or cwd or "codex"
+        alias = (names["sessions"].get(key) or {}).get("name")
+        try:
+            started = int(datetime.fromisoformat(str(c["started"]).replace("Z", "+00:00")).timestamp() * 1000)
+        except ValueError:
+            started = int(c["mtime"] * 1000)
+        out.append({
+            "sessionId": sid, "key": key, "name": alias or orig, "origName": orig if alias else None,
+            "cwd": cwd, "project": names["groups"].get(cwd) or folder,
+            "folder": folder if names["groups"].get(cwd) else None,
+            "kind": "codex",
+            # долгая команда может молчать, поэтому «работает» держим 10 минут после последней записи
+            "state": "working" if c["running"] and now - c["mtime"] < 600 else "idle",
+            "startedAt": started,
+            "lastAt": feed[-1]["ts"] if feed else None,
+            "now": feed[-1]["text"][:160] if feed else "", "nowRole": feed[-1]["role"] if feed else "",
+            "canFocus": False, "canSend": False, "hint": CODEX_HINT, "subagents": [],
+        })
+    for path in set(_codex_cache) - alive:
+        del _codex_cache[path]
+    for sid in [k for k, v in _codex_paths.items() if v not in alive]:
+        del _codex_paths[sid]
+    return out
 
 
 # ---------- кто кого запустил ----------
@@ -385,6 +551,8 @@ def clean_user_text(text: str) -> str:
 
 
 def read_feed(sid: str) -> list[dict]:
+    if sid in _codex_paths:
+        return (parse_codex(_codex_paths[sid]) or {}).get("items", [])
     path = transcript_path(sid)
     if not path:
         return []
@@ -853,6 +1021,7 @@ def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AgentOffice"
+    timeout = 15                                   # не держим соединения, которые молчат
 
     def log_message(self, *a):  # тихо
         pass
@@ -869,6 +1038,17 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, code: int, obj):
         self.reply(code, json.dumps(obj, ensure_ascii=False).encode(),
                    "application/json; charset=utf-8")
+
+    def body(self, limit: int = 20000) -> dict | None:
+        """JSON из тела запроса; None, если длина или содержимое не в порядке."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= limit:
+                return None
+            d = json.loads(self.rfile.read(n) or b"{}")
+            return d if isinstance(d, dict) else None
+        except (ValueError, OSError):
+            return None
 
     def host_ok(self) -> bool:
         port = self.server.server_address[1]
@@ -899,33 +1079,22 @@ class Handler(BaseHTTPRequestHandler):
         self.json(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.host_ok() and self.path == "/api/boot":       # обмен одноразового кода на токен
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                code = str(json.loads(self.rfile.read(min(n, 2000)) or b"{}").get("code") or "")
-            except (ValueError, json.JSONDecodeError, AttributeError):
-                code = ""
-            if redeem_boot_code(code):
+        if not self.host_ok():
+            return self.json(403, {"error": "forbidden"})
+        body = self.body(2000 if self.path == "/api/boot" else 20000)
+        if body is None:
+            return self.json(400, {"error": "bad request body"})
+        text = lambda key: str(body.get(key) or "")
+        if self.path == "/api/boot":                # обмен одноразового кода на токен
+            if redeem_boot_code(text("code")):
                 return self.json(200, {"token": TOKEN})
             return self.json(403, {"error": "Ссылка уже использована или устарела."})
-        if not self.host_ok() or not self.api_ok():
+        if not self.api_ok():
             return self.json(403, {"error": "forbidden"})
         if self.path == "/api/names":
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
-                return self.json(*set_name(str(body.get("type")), str(body.get("key") or ""),
-                                           str(body.get("name") or "")))
-            except (ValueError, json.JSONDecodeError, AttributeError):
-                return self.json(400, {"error": "bad json"})
+            return self.json(*set_name(text("type"), text("key"), text("name")))
         if self.path == "/api/sessions/new":
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
-                return self.json(*new_session(str(body.get("cwd") or ""), str(body.get("mode") or ""),
-                                              str(body.get("name") or ""), str(body.get("prompt") or "")))
-            except (ValueError, json.JSONDecodeError, AttributeError):
-                return self.json(400, {"error": "bad json"})
+            return self.json(*new_session(text("cwd"), text("mode"), text("name"), text("prompt")))
         m = re.match(r"^/api/sessions/([0-9a-f-]{36})/(focus|send|interrupt)$", self.path)
         if not m or not SID_RE.match(m.group(1)):
             return self.json(404, {"error": "not found"})
@@ -934,13 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(*focus(sid))
         if action == "interrupt":
             return self.json(*interrupt(sid))
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 20000)) or b"{}")
-            text = str(body.get("text") or "")
-        except (ValueError, json.JSONDecodeError):
-            return self.json(400, {"error": "bad json"})
-        self.json(*send(sid, text))
+        self.json(*send(sid, text("text")))
 
 
 def find_app_browser() -> str | None:
@@ -983,13 +1146,13 @@ def main():
     if args.window:
         browser = find_app_browser()
         if browser:
-            subprocess.Popen([browser, f"--app={base}#boot={new_boot_code()}", "--window-size=1320,860"],
+            subprocess.Popen([browser, f"--app={launch_page(base)}", "--window-size=1320,860"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             print("Не нашел Chrome, Edge или Chromium: открываю в обычном браузере.", flush=True)
-            webbrowser.open(f"{base}#boot={new_boot_code()}")
+            webbrowser.open(launch_page(base))
     elif args.open:
-        webbrowser.open(f"{base}#boot={new_boot_code()}")
+        webbrowser.open(launch_page(base))
     if args.exit_with_parent:
         parent = os.getppid()
 
