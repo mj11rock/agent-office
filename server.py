@@ -94,6 +94,7 @@ _names_lock = threading.Lock()
 _lock = threading.Lock()
 _sessions_cache: tuple[float, list] = (0.0, [])
 _feed_cache: dict[str, tuple[tuple, list]] = {}
+_ctx_cache: dict[str, int] = {}          # sid -> сколько токенов контекста занято в последнем ходе
 _links_cache: dict[str, list] = {}       # sid -> [(время, адрес или имя собеседника)]
 PEER_IN_RE = re.compile(r'<cross-session-message from="([^"]*)"(?: from-name="([^"]*)")?')
 SOCK_RE = re.compile(r"/(\d+)\.sock$")
@@ -175,6 +176,31 @@ def touch_names(keys: set) -> None:
             pass
 
 
+# ---------- заполнение контекста («возраст» агента) ----------
+
+_window_cache: tuple[float, int] = (0.0, 0)
+
+
+def context_limit(used: int) -> int:
+    """Размер окна контекста: AGENT_OFFICE_CONTEXT, затем autoCompactWindow из настроек Claude Code."""
+    global _window_cache
+    env = os.environ.get("AGENT_OFFICE_CONTEXT", "")
+    if env.isdigit():
+        return int(env)
+    ts, cached = _window_cache
+    if time.time() - ts > 60:
+        cached = 0
+        try:
+            with open(os.path.expanduser("~/.claude/settings.json"), encoding="utf-8") as f:
+                found = re.findall(r'"autoCompactWindow"\s*:\s*(\d+)', f.read())
+            cached = max(map(int, found)) if found else 0
+        except OSError:
+            pass
+        _window_cache = (time.time(), cached)
+    # без настройки считаем окно в 200 тыс., пока сессия сама не показала, что оно больше
+    return cached or (1_000_000 if used > 200_000 else 200_000)
+
+
 # ---------- сессии ----------
 
 def list_sessions() -> list[dict]:
@@ -223,6 +249,8 @@ def list_sessions() -> list[dict]:
             "canSend": kind == "interactive" and reachable and state in ("idle", "working"),
             "hint": NO_TERMINAL_HINT if kind == "interactive" and not reachable else None,
             "subagents": subagents(sid),
+            "context": _ctx_cache.get(sid, 0),
+            "contextLimit": context_limit(_ctx_cache.get(sid, 0)),
         })
     out.extend(codex_sessions(names))
     touch_names({s["key"] for s in out})
@@ -306,8 +334,10 @@ def parse_codex(path: str) -> dict | None:
     if not SID_RE.match(sid):
         return None
     cwd, last_task, items = str(meta.get("cwd") or ""), "", []
+    ctx = window = 0
     for line in data.splitlines():
-        if len(line) > 300_000 or not (b"response_item" in line or b"task_" in line or b"turn_context" in line):
+        if len(line) > 300_000 or not (b"response_item" in line or b"task_" in line
+                                       or b"turn_context" in line or b"token_count" in line):
             continue
         try:
             d = json.loads(line)
@@ -320,6 +350,15 @@ def parse_codex(path: str) -> dict | None:
             cwd = str(p["cwd"])
         elif kind == "event_msg" and p.get("type") in ("task_started", "task_complete"):
             last_task = p["type"]
+            if str(p.get("model_context_window") or "").isdigit():
+                window = int(p["model_context_window"])
+        elif kind == "event_msg" and p.get("type") == "token_count":
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
+            last = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+            if isinstance(last.get("input_tokens"), int):
+                ctx = last["input_tokens"]
+            if isinstance(info.get("model_context_window"), int):
+                window = info["model_context_window"]
         elif kind == "response_item":
             t = p.get("type")
             if t == "message" and p.get("role") in ("user", "assistant"):
@@ -331,7 +370,8 @@ def parse_codex(path: str) -> dict | None:
                 first = arg.splitlines()[0][:200] if arg else ""
                 items.append({"role": "tool", "text": f"{p.get('name') or 'tool'}: {first}" if first else str(p.get("name")), "ts": ts})
     out = {"id": sid, "cwd": cwd, "started": meta.get("timestamp"), "mtime": st.st_mtime,
-           "running": last_task == "task_started", "items": items[-120:]}
+           "running": last_task == "task_started", "items": items[-120:],
+           "context": ctx, "window": window}
     _codex_cache[path] = (key, out)
     return out
 
@@ -371,6 +411,7 @@ def codex_sessions(names: dict) -> list[dict]:
             "lastAt": feed[-1]["ts"] if feed else None,
             "now": feed[-1]["text"][:160] if feed else "", "nowRole": feed[-1]["role"] if feed else "",
             "canFocus": False, "canSend": False, "hint": CODEX_HINT, "subagents": [],
+            "context": c["context"], "contextLimit": c["window"] or 258_400,
         })
     for path in set(_codex_cache) - alive:
         del _codex_cache[path]
@@ -571,6 +612,7 @@ def read_feed(sid: str) -> list[dict]:
         data = f.read()
     items: list[dict] = []
     links: list[tuple] = []
+    ctx = 0
     for line in data.splitlines():
         if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
             continue
@@ -595,6 +637,12 @@ def read_feed(sid: str) -> list[dict]:
                 to = (b.get("input") or {}).get("to")
                 if isinstance(to, str):
                     links.append((ts, to, to))
+        if role == "assistant":
+            u = (d.get("message") or {}).get("usage") or {}
+            used = sum(int(u.get(k) or 0) for k in
+                       ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            if used:
+                ctx = used
         if d.get("isMeta"):
             continue
         for b in content or []:
@@ -614,6 +662,7 @@ def read_feed(sid: str) -> list[dict]:
                 })
     items = items[-120:]
     _links_cache[sid] = links[-40:]
+    _ctx_cache[sid] = ctx
     _feed_cache[sid] = (key, items)
     return items
 
@@ -780,7 +829,9 @@ on run argv
       repeat with t in tabs of w
         repeat with s in sessions of t
           if tty of s is targetTty then
-            tell s to write text msg
+            tell s to write text msg newline NO
+            delay 0.4
+            tell s to write text (ASCII character 13) newline NO
             return "ok"
           end if
         end repeat
@@ -802,8 +853,11 @@ on run argv
 end run
 '''
 
+# Текст и Enter уходят двумя отдельными нажатиями: если послать их разом,
+# интерфейс Claude Code считает это вставкой и не отправляет сообщение.
 INTERRUPT_SCRIPT = SEND_SCRIPT.replace(
-    "tell s to write text msg", "tell s to write text (ASCII character 27) newline NO")
+    "tell s to write text msg newline NO", "tell s to write text (ASCII character 27) newline NO").replace(
+    "            delay 0.4\n            tell s to write text (ASCII character 13) newline NO\n", "")
 
 
 def osa(script: str, *args: str) -> str:
@@ -961,6 +1015,7 @@ def send(sid: str, text: str) -> tuple[int, dict]:
     if term[0] == "tmux":
         result = call(["tmux", "send-keys", "-t", term[1], "-l", "--", text])
         if result == "ok":
+            time.sleep(0.4)                      # иначе текст и Enter придут как одна вставка
             result = call(["tmux", "send-keys", "-t", term[1], "Enter"])
         return explain(result)
     return explain(osa(SEND_SCRIPT, term[1], text))
@@ -1012,6 +1067,102 @@ def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]
         result = explain(open_terminal(cwd, [CLAUDE, *args]))
     else:
         return 400, {"error": "Неизвестный способ запуска."}
+    with _lock:
+        _sessions_cache = (0.0, [])
+    return result
+
+
+# ---------- криокамера: закрытые сессии ----------
+
+CRYO_DAYS = 30
+CRYO_LIMIT = 80
+CWD_RE = re.compile(rb'"cwd":"((?:[^"\\]|\\.)*)"')
+_cryo_cache: dict[str, tuple[tuple, dict]] = {}
+
+
+def cryo_entry(path: str, st: os.stat_result) -> dict | None:
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _cryo_cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        with open(path, "rb") as f:
+            head = f.read(200_000)
+            if st.st_size > 500_000:
+                f.seek(st.st_size - 300_000)
+                f.readline()
+                tail = f.read()
+            else:
+                tail = head + f.read()
+    except OSError:
+        return None
+    title = prompt = ""
+    for line in tail.splitlines():
+        if b'"type":"ai-title"' in line or b'"type":"last-prompt"' in line:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            title = str(d.get("aiTitle") or title)
+            prompt = str(d.get("lastPrompt") or prompt)
+    m = CWD_RE.search(tail) or CWD_RE.search(head)
+    try:
+        cwd = json.loads(b'"' + m.group(1) + b'"') if m else ""
+    except json.JSONDecodeError:
+        cwd = ""
+    name = " ".join((title or prompt).split())[:90]
+    out = None
+    if name and cwd:                             # пустые заготовки без разговора не показываем
+        out = {"sessionId": os.path.basename(path)[:-6], "name": name, "cwd": cwd,
+               "project": os.path.basename(cwd.rstrip("/\\")) or cwd,
+               "lastAt": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat()}
+    _cryo_cache[path] = (key, out)
+    return out
+
+
+def cryo_sessions() -> list[dict]:
+    """Недавние закрытые сессии Claude Code: те, чьи журналы есть, а процесса уже нет."""
+    live = {s["sessionId"] for s in list_sessions()}
+    names = load_names()
+    files = []
+    horizon = time.time() - CRYO_DAYS * 86400
+    for path in glob.iglob(os.path.join(PROJECTS, "*", "*.jsonl")):
+        sid = os.path.basename(path)[:-6]
+        if sid in live or not SID_RE.match(sid):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if st.st_mtime >= horizon:
+            files.append((st.st_mtime, path, st))
+    files.sort(reverse=True)
+    out = []
+    for _, path, st in files:
+        e = cryo_entry(path, st)
+        if e:
+            out.append({**e, "project": names["groups"].get(e["cwd"]) or e["project"]})
+            if len(out) >= CRYO_LIMIT:
+                break
+    return out
+
+
+def wake(sid: str) -> tuple[int, dict]:
+    """Разбудить закрытую сессию: claude --resume в новом окне терминала."""
+    global _sessions_cache
+    if raw_session(sid):
+        return 409, {"error": "Эта сессия уже запущена."}
+    path = transcript_path(sid)
+    if not path:
+        return 404, {"error": "Журнал этой сессии не найден."}
+    try:
+        entry = cryo_entry(path, os.stat(path))
+    except OSError:
+        entry = None
+    cwd = entry["cwd"] if entry else ""
+    if not os.path.isdir(cwd):
+        return 409, {"error": "Папки этой сессии больше нет: " + (cwd or "неизвестно")}
+    result = explain(open_terminal(cwd, [CLAUDE, "--resume", sid]))
     with _lock:
         _sessions_cache = (0.0, [])
     return result
@@ -1118,6 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, usage_summary())
         if path == "/api/music":
             return self.json(200, music_state())
+        if path == "/api/cryo":
+            return self.json(200, cryo_sessions())
         m = re.match(r"^/api/sessions/([0-9a-f-]{36})/feed$", path)
         if m and SID_RE.match(m.group(1)):
             return self.json(200, read_feed(m.group(1))[-60:])
@@ -1140,7 +1293,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(*set_name(text("type"), text("key"), text("name")))
         if self.path == "/api/sessions/new":
             return self.json(*new_session(text("cwd"), text("mode"), text("name"), text("prompt")))
-        m = re.match(r"^/api/sessions/([0-9a-f-]{36})/(focus|send|interrupt)$", self.path)
+        m = re.match(r"^/api/sessions/([0-9a-f-]{36})/(focus|send|interrupt|wake)$", self.path)
         if not m or not SID_RE.match(m.group(1)):
             return self.json(404, {"error": "not found"})
         sid, action = m.groups()
@@ -1148,6 +1301,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(*focus(sid))
         if action == "interrupt":
             return self.json(*interrupt(sid))
+        if action == "wake":
+            return self.json(*wake(sid))
         self.json(*send(sid, text("text")))
 
 
