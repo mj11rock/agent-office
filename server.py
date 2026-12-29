@@ -1017,6 +1017,49 @@ def new_session(cwd: str, mode: str, name: str, prompt: str) -> tuple[int, dict]
     return result
 
 
+# ---------- играет ли музыка ----------
+
+PLAYER_SCRIPT = '''
+on run argv
+  tell application (item 1 of argv)
+    if (player state as string) is "playing" then return (artist of current track) & " – " & (name of current track)
+  end tell
+  return ""
+end run
+'''
+_music_cache: tuple[float, dict] = (0.0, {"playing": False, "title": None})
+
+
+def music_state() -> dict:
+    """Играет ли сейчас музыка. Плеер не запускаем: спрашиваем только уже открытый."""
+    global _music_cache
+    ts, cached = _music_cache
+    if time.time() - ts < 3:
+        return cached
+    state = {"playing": False, "title": None}
+    if IS_MAC:
+        for app in ("Spotify", "Music"):
+            if run(["pgrep", "-x", app], timeout=3).strip():
+                title = osa(PLAYER_SCRIPT, app)
+                if title and not title.startswith("error:"):
+                    state = {"playing": True, "title": title[:120]}
+                    break
+        if not state["playing"]:
+            # любой другой звук (видео в браузере): системная отметка о выводе звука без микрофона
+            for line in run(["pmset", "-g", "assertions"], timeout=3).splitlines():
+                if "Resources:" in line and "audio-out" in line and "audio-in" not in line:
+                    state["playing"] = True
+    elif not IS_WIN:
+        if shutil.which("playerctl"):
+            if run(["playerctl", "status"], timeout=3).strip() == "Playing":
+                title = run(["playerctl", "metadata", "--format", "{{artist}} – {{title}}"], timeout=3).strip()
+                state = {"playing": True, "title": title[:120] or None}
+        elif shutil.which("pactl"):
+            state["playing"] = "Corked: no" in run(["pactl", "list", "sink-inputs"], timeout=3)
+    _music_cache = (time.time(), state)
+    return state
+
+
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -1073,6 +1116,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, list_sessions())
         if path == "/api/usage":
             return self.json(200, usage_summary())
+        if path == "/api/music":
+            return self.json(200, music_state())
         m = re.match(r"^/api/sessions/([0-9a-f-]{36})/feed$", path)
         if m and SID_RE.match(m.group(1)):
             return self.json(200, read_feed(m.group(1))[-60:])

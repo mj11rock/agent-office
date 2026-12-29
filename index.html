@@ -202,6 +202,7 @@
 </aside>
 
 <script>
+const DEMO_MUSIC = new URLSearchParams(location.search).has("music");
 const DEMO = new URLSearchParams(location.search).has("demo");   // ?demo: офис с выдуманными сессиями
 const HASH = location.hash.slice(1);
 let TOKEN = HASH.startsWith("boot=") ? "" : HASH || sessionStorage.getItem("officeToken") || "";
@@ -248,6 +249,8 @@ function demoApi(path) {
     week: { input: 21000, output: 6900000, cacheWrite: 31000000, cacheRead: 412000000, usd: 274.9, unpriced: 0, total: 449921000 },
     month: { input: 64000, output: 19800000, cacheWrite: 98000000, cacheRead: 1310000000, usd: 842.3, unpriced: 0, total: 1427864000 },
   };
+  if (path === "/api/music") return DEMO_MUSIC
+    ? { playing: true, title: "Demo Band – Office Groove" } : { playing: false, title: null };
   if (path.endsWith("/feed")) return [
     { role: "user", text: "Перенеси возвраты на новый платежный API и не сломай старые заказы." },
     { role: "tool", text: "Grep: refundOrder(" },
@@ -301,6 +304,7 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const cv = $("office"), g = cv.getContext("2d");
 const bg = document.createElement("canvas"), bgc = bg.getContext("2d");
 let office = null, officeKey = "", scale = 2, hover = null, now = 0;
+let music = { playing: false, title: null };
 const actors = new Map();
 
 function hash(str) { let h = 2166136261; for (const c of str) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return h >>> 0; }
@@ -466,15 +470,17 @@ function look(sid) {
   return { hair: HAIRS[h % HAIRS.length], skin: SKINS[(h >>> 4) % SKINS.length],
            shirt: `hsl(${(h >>> 8) % 360} 55% 52%)`, pants: (h >>> 20) % 2 ? "#2b3350" : "#3b3b44" };
 }
-function drawChar(fx, fy, dir, frame, L, sit) {
+function drawChar(fx, fy, dir, frame, L, sit, up) {
   const x = Math.round(fx) - 5, y = Math.round(fy) - 14;
   if (!sit) {
     R(g, x + 1, y + 13, 8, 2, "rgba(0,0,0,.2)");
     R(g, x + 2, y + 12, 2, frame === 1 ? 1 : 2, L.pants); R(g, x + 6, y + 12, 2, frame === 2 ? 1 : 2, L.pants);
   } else if (dir !== "up") { R(g, x + 2, y + 12, 2, 3, L.pants); R(g, x + 6, y + 12, 2, 3, L.pants); }
   R(g, x + 1, y + 7, 8, 5, L.shirt);
-  R(g, x, y + 8, 1, 3, L.shirt); R(g, x + 9, y + 8, 1, 3, L.shirt);
-  R(g, x, y + 11, 1, 1, L.skin); R(g, x + 9, y + 11, 1, 1, L.skin);
+  for (const [side, ax] of [["l", x], ["r", x + 9]]) {        // рука вниз или вверх (танец)
+    if (up === side || up === "b") { R(g, ax, y + 5, 1, 3, L.shirt); R(g, ax, y + 4, 1, 1, L.skin); }
+    else { R(g, ax, y + 8, 1, 3, L.shirt); R(g, ax, y + 11, 1, 1, L.skin); }
+  }
   R(g, x + 1, y + 1, 8, 6, L.skin);
   if (L.codex) { R(g, x, y + 2, 1, 3, "#10a37f"); R(g, x + 9, y + 2, 1, 3, "#10a37f"); }   // наушники: агент Codex
   if (dir === "up") { R(g, x + 1, y, 8, 6, L.hair); R(g, x + 3, y + 6, 4, 1, L.skin); }
@@ -555,7 +561,7 @@ function stepActor(a, s, dt) {
   }
   if (kind === "seat" || (kind === "spot" && !idle)) return go(a, a.cell);
   if (!idle) return;
-  a.timer -= dt;
+  a.timer -= dt * (music.playing && kind === "desk" ? 5 : music.playing ? .35 : 1);   // на музыку идут быстрее и остаются дольше
   if (a.timer > 0) return;
   if (kind === "spot") return go(a, a.cell);
   const p = pickFree(office.spots, a);
@@ -616,6 +622,7 @@ function frame(t) {
   const live = sessions.map(s => [s, actors.get(s.sessionId)]).filter(p => p[1]);
   for (const [s, a] of live) { stepActor(a, s, dt); drawScreen(a.cell, a, s); }
   drawLinks(live);
+  if (music.playing && !calm) drawParty();
   live.sort((p, q) => p[1].y - q[1].y);
   for (const [s, a] of live) {
     const st = stateClass(s.state);
@@ -630,7 +637,8 @@ function frame(t) {
       else if (st === "idle") drawBubble(a.x + 13, a.y - 24 - (Math.floor(now * 1.5) % 2), "z");
     } else {
       const walking = !!a.path, p = a.at;
-      drawChar(a.x, a.y, a.dir, walking ? 1 + Math.floor(now * 7) % 2 : 0, a.L, !walking && p.sit);
+      if (!walking && p.kind === "spot" && music.playing && !calm) drawDancer(a, p);
+      else drawChar(a.x, a.y, a.dir, walking ? 1 + Math.floor(now * 7) % 2 : 0, a.L, !walking && p.sit);
       if (!walking && p.kind === "seat") {
         if (p.chair) { R(g, p.x - 7, p.y - 6, 14, 5, "#2e3340"); R(g, p.x - 7, p.y - 6, 14, 1, "#3d4352"); }
         if (Math.floor(now * .6 + office.seats.indexOf(p) * .7) % 2) drawBubble(a.x + 12, a.y - (p.chair ? 30 : 26), ".");
@@ -666,6 +674,30 @@ function frame(t) {
   g.fillStyle = "#2b2823"; g.fillRect(x, y, w, 13 * dpr);
   g.fillStyle = "#f4f1ea"; g.fillText("Переговорка", x + 5 * dpr, y + 7 * dpr);
 }
+function drawDancer(a, p) {                    // отдыхающий танцует под музыку
+  const beat = Math.floor(now * 4 + a.h % 4), step = beat % 4, hop = beat % 2;
+  if (p.sit) {                                 // на диване: качает головой и машет рукой
+    drawChar(a.x, a.y - hop, "down", 0, a.L, true, step < 2 ? "l" : "r");
+  } else {
+    const dx = [0, 1, 0, -1][step], dir = ["down", "right", "down", "left"][step];
+    drawChar(a.x + dx, a.y - hop, dir, 1 + hop, a.L, false, ["l", "b", "r", "b"][step]);
+  }
+  const t = (now * .9 + (a.h % 7) / 7) % 1, nx = a.x + 8 + Math.sin(now * 3 + a.h) * 2, ny = a.y - 16 - t * 10;
+  const col = ["#f2d24b", "#7ad7ff", "#ff8fb0"][a.h % 3];
+  R(g, nx, ny + 3, 2, 2, col); R(g, nx + 1, ny, 1, 4, col); R(g, nx + 2, ny, 2, 1, col);   // нотка
+}
+function drawParty() {                         // цветомузыка на ковре и колонка в лаунже
+  const LX = office.LX, beat = Math.floor(now * 4), cols = ["#f2d24b", "#7ad7ff", "#ff8fb0", "#8fe38f"];
+  g.globalAlpha = .22;
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++)
+    if ((i + j + beat) % 2) R(g, LX + 42 + i * 18, 136 + j * 13, 16, 11, cols[(i * 3 + j + beat) % 4]);
+  g.globalAlpha = 1;
+  const sx = LX + 118, sy = 84, pulse = beat % 2;
+  R(g, sx, sy, 10, 16, "#22222a"); R(g, sx + 1, sy + 1, 8, 14, "#3a3a48");
+  R(g, sx + 3 - pulse, sy + 2 - pulse, 4 + pulse * 2, 4 + pulse * 2, "#0c0c10"); R(g, sx + 4, sy + 3, 2, 2, "#7ad7ff");
+  R(g, sx + 2 - pulse, sy + 8 - pulse, 6 + pulse * 2, 6 + pulse * 2, "#0c0c10"); R(g, sx + 4, sy + 10, 2, 2, "#f2d24b");
+}
+
 function drawBot(x, y, h) {                    // маленький помощник: субагент
   R(g, x, y + 7, 5, 1, "rgba(0,0,0,.2)");
   R(g, x + 2, y - 2, 1, 2, "#8a8d94"); R(g, x + 2, y - 3, 1, 1, Math.floor(now * 3 + h) % 2 ? "#ff6b4d" : "#f2d24b");
@@ -1029,6 +1061,12 @@ async function tick() {
       : "Нет доступа. Откройте ссылку, которую сервер напечатал при запуске (или запустите его с --open).";
   }
   loadFeed();
+  try {
+    const was = music.playing; music = await api("/api/music");
+    if (music.playing !== was && !hover) $("status").textContent = music.playing
+      ? "♪ Играет музыка" + (music.title ? ": " + music.title : "") + ". Свободные агенты идут танцевать"
+      : "Кликните по агенту, чтобы открыть его сессию";
+  } catch (e) {}
 }
 function tokens(n) {
   if (n >= 1e9) return (n / 1e9).toFixed(2).replace(".", ",") + " млрд";
